@@ -265,6 +265,9 @@ class VerificationCommand(_Section):
     #: A human-approved policy that pre-existing (baseline) failures of this check are
     #: tolerated. With JUnit results only the same failing tests are tolerated.
     allow_baseline_failures: bool = False
+    #: Set by the application when it injected a JUnit report into a command that may run more
+    #: than one test runner (e.g. pytest && vitest): the report then covers only part of it.
+    junit_covers_part: bool = False
 
     @model_validator(mode="after")
     def _junit_path(self) -> VerificationCommand:
@@ -420,7 +423,12 @@ class TeamConfig(_Section):
                 f"{{ {command}\n}}"
             )
             return VerificationCommand(
-                id=check_id, kind="acceptance", command=wrapped, result_format="junit", junit_path=report
+                id=check_id,
+                kind="acceptance",
+                command=wrapped,
+                result_format="junit",
+                junit_path=report,
+                junit_covers_part=True,
             )
         return VerificationCommand(id=check_id, kind="acceptance", command=command)
 

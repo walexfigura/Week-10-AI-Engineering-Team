@@ -148,9 +148,12 @@ class DockerEnvironment:
             timeout=30,
         )
         if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:300]
             raise IsolationUnavailableError(
-                f"sandbox image '{self.docker.image}' is not available locally "
-                "(build it from templates/sandbox.Dockerfile or set execution.docker.image)"
+                f"sandbox image '{self.docker.image}' is not available to this process "
+                f"(docker said: {detail or f'exit code {proc.returncode}'}). Build it with "
+                "`docker build -t ai-team-sandbox:latest -f templates/sandbox.Dockerfile templates`, or check that "
+                "DOCKER_HOST/DOCKER_CONTEXT in this shell point at the daemon that has the image"
             )
 
     async def run(

@@ -133,6 +133,11 @@ def _truncate(v: Any, n: int = 2000) -> Any:
     return s if len(s) <= n else s[:n] + "…"
 
 
+#: Built-in tool the Claude Code CLI exposes when ``output_format`` is set (name verified from
+#: the real CLI's ``system/init`` tool list).
+STRUCTURED_OUTPUT_TOOL = "StructuredOutput"
+
+
 class ClaudeAgentProvider:
     name = "claude"
 
@@ -153,7 +158,8 @@ class ClaudeAgentProvider:
                 "run_command",
                 "Run a shell command (tests, linters, builds) inside the isolated sandbox that has "
                 "your workspace mounted at /workspace. No network and no credentials are available. "
-                "Returns exit code and the tail of the output.",
+                "Returns exit code and the tail of the output. /workspace exists only inside this tool: "
+                "for Read, Glob, Grep, Edit and Write use paths relative to your current directory.",
                 {"command": str},
             )
             async def run_command(args: dict[str, Any]) -> dict[str, Any]:
@@ -162,6 +168,10 @@ class ClaudeAgentProvider:
 
             mcp_servers["ai_team"] = create_sdk_mcp_server("ai_team", "1.0.0", [run_command])
             allowed.append("mcp__ai_team__run_command")
+        # With output_format set, the CLI adds this tool; the agent returns its result by calling
+        # it. It carries the structured answer only (no file or command access), so the guard
+        # and the permission mode must let it through, or no invocation can ever succeed.
+        allowed.append(STRUCTURED_OUTPUT_TOOL)
         guard.allowed_tools = set(allowed)
 
         cfg = req.config.agents

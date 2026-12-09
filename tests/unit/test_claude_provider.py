@@ -121,3 +121,15 @@ def test_guard_hook_returns_sdk_deny_shape(tmp_path):
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert g.denials
     assert asyncio.run(g.pre_tool_use_hook({"tool_name": "Read", "tool_input": {"file_path": "x"}}, "id", None)) == {}
+
+
+def test_guard_lets_the_structured_output_tool_through(tmp_path):
+    """Regression (first live call): the guard denied StructuredOutput, so no invocation could succeed."""
+    provider = ClaudeAgentProvider(tmp_path / "state")
+    req = _req(tmp_path, role=Role.ORGANIZER, purpose="analyze_ticket", tools=["Read", "Glob", "Grep"], writable=False)
+    guard = ToolGuard(tmp_path, req.role, [], CFG, False, set())
+    opts = provider.build_options(req, guard)
+    assert "StructuredOutput" in opts.allowed_tools
+    assert guard.decide("StructuredOutput", {"understanding": "x", "proposed_acceptance_criteria": []}) is None
+    assert guard.decide("Write", {"file_path": "a.py", "content": "x"}) is not None
+    assert guard.decide("Bash", {"command": "env"}) is not None

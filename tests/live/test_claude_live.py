@@ -41,5 +41,8 @@ def test_live_organizer_structured_output(tmp_path):
     )
     assert res.status == "succeeded", res.error
     assert isinstance(res.output, TicketAnalysis) and res.output.proposed_acceptance_criteria
-    att = store.list_attempts(None)[-1] if hasattr(store, "list_attempts") else None
-    print("cost_usd", res.cost_usd, "turns", res.num_turns, "denials", res.tool_denials, att)
+    att = store.list_attempts(None)[-1]
+    print("cost_usd", res.cost_usd, "turns", res.num_turns, "denials", res.tool_denials)
+    assert att.status == "succeeded" and not att.cost_estimated
+    assert att.cost_usd is not None and 0 < att.cost_usd <= 0.5
+    assert not res.tool_denials, res.tool_denials

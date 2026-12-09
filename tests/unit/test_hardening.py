@@ -183,3 +183,19 @@ def test_run_reports_a_non_repository_clearly(tmp_path):
     )
     assert r.exit_code != 0 and "not a git repository" in r.output
     assert "onboard" not in r.output
+
+
+def test_injected_junit_with_a_failing_second_runner_is_a_failure():
+    from ai_team.services.verification import JUnitSummary
+
+    cfg = parse_config(
+        {
+            **BASE_CONFIG,
+            "tests": {**BASE_CONFIG["tests"], "independent_test_command": "pytest -q a && npx vitest run b"},
+        }
+    )
+    ind = {c.id: c for c in cfg.effective_verification_commands()}["independent-tests"]
+    status, detail = classify(ind, 1, False, JUnitSummary(total=3))
+    assert status == CheckStatus.FAILED and "another part" in detail
+    own = VerificationCommand(id="u", command="x", result_format="junit", junit_path="r.xml")
+    assert classify(own, 1, False, JUnitSummary(total=3))[0] == CheckStatus.EXECUTION_ERROR

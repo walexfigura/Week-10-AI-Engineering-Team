@@ -457,7 +457,23 @@ def test_isolation_unavailable_fails_closed(tmp_path, monkeypatch):
     h.approver = ScriptedApprover({"escalation": None})
     h.start(TICKET)
     run = h.advance()
-    assert run.status == RunStatus.ESCALATED and "could not run" in run.escalation_reason
+    # Pre-flight: the run stops before paying for implementation work that could not be verified.
+    assert run.status == RunStatus.ESCALATED and "isolation is unavailable" in run.escalation_reason
+    assert not marker.exists()
+    assert work_calls(h, "ENG-01") == []
+    # Docker comes back but the sandbox command path still fails closed for the agent's command.
+    monkeypatch.setattr(environments, "docker_available", lambda: (True, "test"))
+    monkeypatch.setattr(environments.DockerEnvironment, "ensure_image", lambda self: None)
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        return (True, "test") if calls["n"] == 1 else (False, "daemon stopped")
+
+    monkeypatch.setattr(environments, "docker_available", flaky)
+    h.store.record_approval_response(run.pending_approval_id, ApprovalStatus.APPROVED, "retry", "human:test")
+    run = h.advance()
+    assert run.status == RunStatus.ESCALATED
     assert not marker.exists()
     assert "NOT EXECUTED" in h.provider.command_outputs[0]
     assert all(c.status == CheckStatus.NOT_RUN for c in h.store.list_checks(run.run_id, run.integrated_commit))

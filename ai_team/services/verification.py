@@ -88,6 +88,11 @@ def classify(
         if junit.errors:
             return CheckStatus.FAILED, f"{junit.errors} test error(s) (possible environment failure)"
         if exit_code != 0:
+            if cmd.junit_covers_part:
+                return (
+                    CheckStatus.FAILED,
+                    f"exit code {exit_code}: the {executed} pytest tests passed, but another part of the command failed",
+                )
             return CheckStatus.EXECUTION_ERROR, f"exit code {exit_code} although all {executed} tests passed"
         return CheckStatus.PASSED, f"{executed} tests passed, {junit.skipped} skipped"
     if exit_code == 0:

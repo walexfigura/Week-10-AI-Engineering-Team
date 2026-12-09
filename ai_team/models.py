@@ -305,7 +305,10 @@ class ReviewReport(BaseModel):
 
 class CorrectionGroup(BaseModel):
     model_config = _STRICT
-    finding_ids: list[str]
+    finding_ids: list[str] = Field(description="IDs of blocking review findings (e.g. REV-001) this group fixes")
+    check_ids: list[str] = Field(
+        default_factory=list, description="IDs of failing required checks (e.g. backend-ruff-format) this group fixes"
+    )
     role: str
     title: str
     description: str

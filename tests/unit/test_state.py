@@ -74,3 +74,11 @@ def test_state_files_are_private(tmp_path):
     s = StateStore(tmp_path / "st")
     assert oct(s.root.stat().st_mode & 0o777) == "0o700"
     assert oct(s.db_path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_attempts_outside_a_run_can_be_listed(tmp_path):
+    from ai_team.models import AttemptRecord, Role
+
+    s = StateStore(tmp_path / "state")
+    s.start_attempt(AttemptRecord(run_id=None, assignment_id=None, role=Role.ORGANIZER, purpose="analyze_ticket"))
+    assert [a.purpose for a in s.list_attempts(None)] == ["analyze_ticket"]

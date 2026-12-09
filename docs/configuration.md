@@ -118,7 +118,7 @@ The default image is built from `templates/sandbox.Dockerfile` (Python 3.12 with
 20.19 with npm, git, make). Dependencies are installed into the workspace by
 `execution.setup_commands`; onboarding proposes, for example,
 `cd backend && python -m venv .venv && .venv/bin/python -m pip install -q -e '.[dev]'` and then
-uses `.venv/bin/python -m pytest`. A check whose output shows a missing tool or interpreter
+uses `.venv/bin/python -m pytest`. Setup commands run in every agent worktree (so agents can run tests with `run_command`) and in every verification worktree. A path pattern without wildcards, such as `backend/tests/qa`, covers that directory and everything beneath it. A check whose output shows a missing tool or interpreter
 (`python: not found`, `No module named pytest`, docker exit 125) is recorded as
 `execution_error`, an environment gap, never as a test failure.
 

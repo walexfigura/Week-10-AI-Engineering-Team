@@ -418,3 +418,124 @@ def test_conflict_resolution_cannot_plant_a_symlink(harness, tmp_path):
     assert harness.store.get_assignment(run.run_id, "MERGE-01").status == AssignmentStatus.FAILED
     msgs = [e["message"] for e in harness.store.list_events(run.run_id, 500) if e["type"] == "unauthorized_changes"]
     assert msgs and all("symlink" in m for m in msgs)
+
+
+# --------------------------------------------------------------------------- live run: agent workspace setup
+
+
+def test_agent_workspaces_are_prepared_with_setup_commands(tmp_path):
+    """Regression (live run): agents had no installed dependencies, so they could not run any tests."""
+    cfg = config_with(
+        execution={
+            "allow_agent_commands_on_host": True,
+            "setup_commands": ["mkdir -p backend/deps && echo installed > backend/deps/marker.txt"],
+        }
+    )
+    h = harness_for(tmp_path, cfg)
+    h.provider.add(
+        "backend_engineer:work:ENG-01",
+        MockResponse(output=OK, files={"backend/feature.py": "x = 1\n"}, run_commands=["cat backend/deps/marker.txt"]),
+    )
+    h.start(TICKET)
+    run = h.advance()
+    assert run.status == RunStatus.READY_FOR_REVIEW, h.events
+    assert "installed" in h.provider.command_outputs[0]
+    eng = h.store.get_assignment(run.run_id, "ENG-01")
+    assert eng.modified_files == ["backend/feature.py"]  # setup output is never committed
+
+
+def test_agent_edits_to_setup_output_are_still_validated(tmp_path):
+    cfg = config_with(
+        execution={"allow_agent_commands_on_host": True, "setup_commands": ["echo installed > generated.txt"]}
+    )
+    h = harness_for(tmp_path, cfg)
+    h.approver = ScriptedApprover({"escalation": None})
+    tampered = MockResponse(output=OK, files={"generated.txt": "changed by the agent\n"})
+    h.provider.add("backend_engineer:work:ENG-01", tampered, tampered)
+    h.start(TICKET)
+    run = h.advance()
+    assert h.store.get_assignment(run.run_id, "ENG-01").status == AssignmentStatus.FAILED
+    msgs = [e["message"] for e in h.store.list_events(run.run_id, 500) if e["type"] == "unauthorized_changes"]
+    assert msgs and all("generated.txt" in m for m in msgs)
+
+
+def test_conflict_in_security_tests_is_resolved_by_the_security_engineer(tmp_path):
+    """Regression (live run): a conflict in backend security tests was given to the backend engineer,
+    who may never edit independent tests, so it could not be resolved."""
+    h = harness_for(tmp_path)
+    plan = {
+        "approach": "a",
+        "assignments": [
+            parallel_plan()["assignments"][0],
+            {
+                "assignment_id": "SEC-01",
+                "role": "security_engineer",
+                "title": "security tests for the endpoint",
+                "description": "s",
+                "allowed_paths": ["tests/security/**"],
+            },
+        ],
+    }
+    h.provider.add("plan", MockResponse(output=plan))
+    h.provider.add(
+        "security_engineer:work:SEC-01", MockResponse(output=OK, files={"tests/security/test_x.py": "one\n"})
+    )
+    h.provider.add(
+        "security_engineer:work:SEC-TESTS", MockResponse(output=OK, files={"tests/security/test_x.py": "two\n"})
+    )
+    h.provider.add(
+        "security_engineer:work:MERGE-01", MockResponse(output=OK, files={"tests/security/test_x.py": "one and two\n"})
+    )
+    h.start(Ticket(title="Add password reset", description="users reset their password"))
+    run = h.advance()
+    assert run.status == RunStatus.READY_FOR_REVIEW, h.events
+    merge = h.store.get_assignment(run.run_id, "MERGE-01")
+    assert merge.role.value == "security_engineer" and merge.status == AssignmentStatus.COMPLETED
+    assert GitRepo(h.repo).show_file(run.integrated_commit, "tests/security/test_x.py") == "one and two\n"
+
+
+def test_retry_after_failed_conflict_resolution_creates_a_new_one(tmp_path):
+    h = harness_for(tmp_path)
+    plan = {
+        "approach": "a",
+        "assignments": [
+            {**parallel_plan()["assignments"][0], "assignment_id": "ENG-01"},
+            {**parallel_plan()["assignments"][0], "assignment_id": "ENG-02"},
+        ],
+    }
+    h.provider.add("plan", MockResponse(output=plan))
+    h.provider.add("backend_engineer:work:ENG-01", MockResponse(output=OK, files={"backend/app.py": "one\n"}))
+    h.provider.add("backend_engineer:work:ENG-02", MockResponse(output=OK, files={"backend/app.py": "two\n"}))
+    bad = MockResponse(output=OK, files={"backend/app.py": "<<<<<<< still conflicted\n"})
+    good = MockResponse(output=OK, files={"backend/app.py": "one and two\n"})
+    h.provider.add("backend_engineer:work:MERGE-01", bad, bad, good)
+    h.approver = ScriptedApprover({"escalation": None})
+    h.start(TICKET)
+    run = h.advance()
+    assert run.status == RunStatus.ESCALATED
+    h.store.record_approval_response(run.pending_approval_id, ApprovalStatus.APPROVED, "retry", "human:test")
+    run = h.advance()
+    assert run.status == RunStatus.READY_FOR_REVIEW, h.events
+    assert GitRepo(h.repo).show_file(run.integrated_commit, "backend/app.py") == "one and two\n"
+
+
+def test_correction_may_reference_failing_checks(tmp_path):
+    """Regression (live run): the Organizer listed a failing check id under finding_ids and the run escalated."""
+    cfg = config_with(
+        verification={"commands": [{"id": "fmt", "kind": "lint", "command": "test -f backend/fixed.txt"}]}
+    )
+    h = harness_for(tmp_path, cfg)
+    group = {
+        "finding_ids": ["fmt"],
+        "role": "backend_engineer",
+        "title": "format",
+        "description": "make the check pass",
+        "allowed_paths": ["backend/**"],
+    }
+    h.provider.add("plan_corrections", MockResponse(output={"groups": [group]}))
+    h.provider.add("backend_engineer:work:FIX-1-01", MockResponse(output=OK, files={"backend/fixed.txt": "ok\n"}))
+    h.start(TICKET)
+    run = h.advance()
+    assert run.status == RunStatus.READY_FOR_REVIEW, h.events
+    fix = h.store.get_assignment(run.run_id, "FIX-1-01")
+    assert fix.finding_ids == [] and "Failing check `fmt`" in fix.description

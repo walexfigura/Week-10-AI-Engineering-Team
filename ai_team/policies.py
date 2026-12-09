@@ -61,10 +61,13 @@ def glob_match(path: str, pattern: str) -> bool:
     """Match a repository-relative POSIX path against a glob anchored at the repo root.
 
     ``*`` stays within one path segment, ``**`` crosses segments, ``**/`` may match nothing.
-    A pattern ending in ``/`` matches everything below that directory.
+    A pattern ending in ``/`` matches everything below that directory, and so does a literal
+    pattern without wildcards (``backend/tests/qa`` covers ``backend/tests/qa/test_x.py``).
     """
     if pattern.endswith("/"):
         pattern += "**"
+    elif not _WILDCARDS.search(pattern) and path.startswith(pattern + "/"):
+        return True  # a literal path names that file or everything beneath that directory
     return bool(_glob_regex(pattern).match(path))
 
 
@@ -87,7 +90,11 @@ def pattern_within(inner: str, outer_patterns: list[str]) -> bool:
     approval instead of guessing.
     """
     if not _WILDCARDS.search(inner):
-        return matches_any(inner, outer_patterns)
+        # A literal pattern may be a directory: everything beneath it must be covered too.
+        if inner.rstrip("/") in [o.rstrip("/") for o in outer_patterns]:
+            return True
+        deep = inner.rstrip("/") + "/__probe__/__probe__"
+        return matches_any(inner.rstrip("/"), outer_patterns) and matches_any(deep, outer_patterns)
     prefix = static_prefix(inner)
     for outer in outer_patterns:
         if outer in ("**", "**/*"):

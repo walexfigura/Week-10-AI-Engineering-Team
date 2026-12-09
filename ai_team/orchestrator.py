@@ -65,7 +65,7 @@ from ai_team.services.environments import (
     get_environment,
 )
 from ai_team.services.integration import IntegrationService, integration_branch
-from ai_team.services.permissions import filesystem_violation, validate_worktree_changes
+from ai_team.services.permissions import filesystem_violation, snapshot_changes, validate_worktree_changes
 from ai_team.services.pull_requests import render_pull_request
 from ai_team.services.verification import run_checks
 from ai_team.services.worktrees import GitError, GitRepo, git
@@ -1001,10 +1001,46 @@ Map every acceptance criterion to at least one test case. For a bug fix, describ
                     command, workdir, output_path=out, timeout=self.config.execution.command_timeout_seconds
                 )
             except IsolationUnavailableError as exc:
-                return f"NOT EXECUTED: isolation unavailable ({exc}). Commands are never run outside the sandbox."
+                text = f"NOT EXECUTED: isolation unavailable ({exc}). Commands are never run outside the sandbox."
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(f"$ {command}\n{text}\n", encoding="utf-8")
+                self.event("isolation_unavailable", f"{assignment_id}: command not executed: {exc}")
+                return text
             return f"exit_code: {res.exit_code} ({res.status})\n--- output (tail) ---\n{res.output_tail}"
 
         return run_command
+
+    async def _prepare_workspace(
+        self, a: Assignment, path: Path, start: str, name: str
+    ) -> tuple[str, dict[str, str | None]]:
+        """Run execution.setup_commands in an agent worktree so the agent can run tests.
+
+        Runs in the configured execution environment (network allowed, as for verification).
+        Returns a prompt note and a snapshot of what setup changed (excluded from the agent's
+        change set while untouched, never committed).
+        """
+        ex = self.config.execution
+        if not ex.setup_commands or not ex.agent_commands_allowed() or a.kind == AssignmentKind.CONFLICT_RESOLUTION:
+            return "", {}
+        env = self.environment()  # IsolationUnavailableError -> escalation, never host fallback
+        lines = []
+        for i, setup in enumerate(ex.setup_commands, 1):
+            res = await env.run(
+                setup,
+                path,
+                output_path=self.run_dir / "verification_results" / f"setup-{name}-{i}.log",
+                timeout=ex.command_timeout_seconds,
+                network=True,
+            )
+            lines.append(f"- `{setup}` → exit {res.exit_code}")
+            self.event("setup", f"{a.assignment_id}: setup command {i} exit={res.exit_code}")
+        note = (
+            "\n\nThe application prepared your workspace with the repository's setup commands before you started "
+            "(dependencies are installed in the workspace; commands you run have no network):\n" + "\n".join(lines)
+        )
+        baseline = snapshot_changes(path, start)
+        self.store.write_artifact(self.run_id, f"setup_baselines/{name}.json", baseline)
+        return note, baseline
 
     def _next_worktree(self, a: Assignment, last_attempt: int) -> tuple[int, str, Path, str]:
         """Choose the next unused ``<id>-a<n>`` worktree path and branch.
@@ -1154,7 +1190,9 @@ Required outputs: {a.required_outputs or "(see description)"}
             )
         if self.config.execution.agent_commands_allowed():
             parts.append(
-                "Use the run_command tool to run tests inside the sandbox. Write tests for your change and run them."
+                "Use the run_command tool to run tests inside the sandbox. Write tests for your change and run them. "
+                "Inside run_command your workspace is mounted at /workspace; file tools (Read, Glob, Grep, Edit, "
+                "Write) use paths relative to your current directory, never /workspace."
             )
         return "\n\n".join(parts)
 
@@ -1184,10 +1222,11 @@ Required outputs: {a.required_outputs or "(see description)"}
             a = self.store.update_assignment(
                 self.run_id, a.assignment_id, attempts=attempt_no, start_commit=start, branch=branch, worktree=str(path)
             )
+            setup_note, setup_baseline = await self._prepare_workspace(a, path, start, name)
             result = await self.runner.invoke(
                 a.role,
                 "work",
-                self._work_prompt(a, violations),
+                self._work_prompt(a, violations) + setup_note,
                 path,
                 assignment_id=a.assignment_id,
                 allowed_paths=a.allowed_paths,
@@ -1219,6 +1258,7 @@ Required outputs: {a.required_outputs or "(see description)"}
                 cfg,
                 expected_gitdir=gitdir,
                 preapproved=preapproved,
+                setup_baseline=setup_baseline,
             )
             if not check.ok:
                 violations = check.violation_messages()
@@ -1449,6 +1489,17 @@ Required outputs: {a.required_outputs or "(see description)"}
                 if d in by_id
             ):
                 self.store.update_assignment(self.run_id, a.assignment_id, status=AssignmentStatus.PENDING, blockers=[])
+        runnable = [
+            a
+            for a in self.store.list_assignments(self.run_id)
+            if a.status in (AssignmentStatus.PENDING, AssignmentStatus.READY)
+        ]
+        if runnable and (
+            self.config.execution.agent_commands_allowed() or self.config.effective_verification_commands()
+        ):
+            # Pre-flight: agents and checks need the sandbox. Find out before paying for agent work
+            # that could not be verified (raises IsolationUnavailableError -> escalation).
+            self.environment()
         deadline = datetime.fromisoformat(run.deadline_at) if run.deadline_at else None
         outcome = await _scheduler(self, deadline).run()
         self.event(
@@ -1483,6 +1534,8 @@ Required outputs: {a.required_outputs or "(see description)"}
 
     def _commit_approved_sensitive(self, a: Assignment, ap: Approval) -> None:
         wt = GitRepo(a.worktree or "")
+        baseline_file = self.run_dir / "setup_baselines" / f"{Path(a.worktree or '').name}.json"
+        baseline = json.loads(baseline_file.read_text()) if baseline_file.exists() else None
         check = validate_worktree_changes(
             Path(a.worktree or ""),
             a.start_commit or "",
@@ -1490,6 +1543,7 @@ Required outputs: {a.required_outputs or "(see description)"}
             a.allowed_paths,
             self.config,
             preapproved=frozenset({"dependencies", "database"}),
+            setup_baseline=baseline,
         )
         approved_files = set(ap.proposal.get("files", []))
         extra = [c.path for c in check.accepted if c.path not in approved_files]
@@ -1546,10 +1600,16 @@ Required outputs: {a.required_outputs or "(see description)"}
                 )
             self.event("merge_conflict", f"{result.conflict_assignment} conflicts on {result.conflict_files}")
             conflicting = self.store.get_assignment(self.run_id, result.conflict_assignment)
+            # Only a role that may actually write every conflicted file can resolve the conflict
+            # (independent QA/security tests belong to their reviewers, never to engineers).
+            candidates = [*sorted(ENGINEER_ROLES, key=lambda r: r.value), Role.QA_REVIEWER, Role.SECURITY_ENGINEER]
             roles = {
                 r
-                for r in ENGINEER_ROLES
-                if all(matches_any(f, role_scope(r, self.config)) for f in result.conflict_files)
+                for r in candidates
+                if all(
+                    classify_change(f, r, role_scope(r, self.config), self.config).decision == "allowed"
+                    for f in result.conflict_files
+                )
             }
             role = conflicting.role if conflicting.role in roles else (next(iter(roles)) if len(roles) == 1 else None)
             if role is None:
@@ -1611,20 +1671,26 @@ Required outputs: {a.required_outputs or "(see description)"}
         except IsolationUnavailableError as exc:
             env, unavailable = None, str(exc)
         out_dir = self.run_dir / "verification_results"
-        if env is not None:
-            for i, setup in enumerate(self.config.execution.setup_commands, 1):
+
+        async def setup(worktree: Path, sha: str) -> None:
+            if env is None:
+                return
+            for i, command in enumerate(self.config.execution.setup_commands, 1):
                 res = await env.run(
-                    setup,
-                    path,
-                    output_path=out_dir / f"setup-{commit[:12]}-{i}.log",
+                    command,
+                    worktree,
+                    output_path=out_dir / f"setup-{sha[:12]}-{i}.log",
                     timeout=self.config.execution.command_timeout_seconds,
                     network=True,
                 )
-                self.event("setup", f"setup command {i} exit={res.exit_code}")
+                self.event("setup", f"setup command {i} at {sha[:12]} exit={res.exit_code}")
+
+        await setup(path, commit)
         if run.status == RunStatus.VERIFYING and not self.store.list_checks(
             self.run_id, run.base_commit, phase="baseline"
         ):
             base_path = self.verification_worktree(run.base_commit)
+            await setup(base_path, run.base_commit)  # the baseline needs the same dependencies
             baseline = await run_checks(
                 env,
                 self.config.effective_verification_commands(),
@@ -1853,6 +1919,8 @@ Diff stat:
 choose the responsible role and a minimal allowed modification scope. Set requires_architect if the technical
 solution must change, requires_human_decision if approved business requirements would need to change.
 
+Reference blocking findings in finding_ids and failing checks (by check_id) in check_ids.
+
 Blocking findings: {json.dumps([f.model_dump(include={"finding_id", "reviewer", "severity", "category", "file", "description", "recommended_action"}) for f in findings], indent=2)}
 Failing required checks: {json.dumps(check_info, indent=2)[:12000]}
 Assignments and scopes: {json.dumps([{"id": a.assignment_id, "role": a.role.value, "scope": a.allowed_paths} for a in assignments], indent=2)}"""
@@ -1898,9 +1966,15 @@ Assignments and scopes: {json.dumps([{"id": a.assignment_id, "role": a.role.valu
                 return self.escalate(f"correction assigned to invalid role {g.role}")
             if role not in ENGINEER_ROLES | {Role.QA_REVIEWER, Role.SECURITY_ENGINEER}:
                 return self.escalate(f"correction assigned to non-implementing role {g.role}")
-            unknown = [x for x in g.finding_ids if x not in known_ids]
+            failing_ids = {c["check_id"] for c in check_info}
+            # Agents sometimes list a failing check under finding_ids; it is a known problem, not an error.
+            g.check_ids = sorted(set(g.check_ids) | {x for x in g.finding_ids if x in failing_ids})
+            g.finding_ids = [x for x in g.finding_ids if x not in failing_ids]
+            unknown = [x for x in g.finding_ids if x not in known_ids] + [
+                x for x in g.check_ids if x not in failing_ids
+            ]
             if unknown:
-                return self.escalate(f"correction references unknown findings {unknown}")
+                return self.escalate(f"correction references unknown findings or checks {unknown}")
             approved_scope = approved_by_role.get(role.value, []) + role_scope(role, cfg)
             outside = [p for p in g.allowed_paths if not pattern_within(p, approved_scope)]
             if outside or not g.allowed_paths:
@@ -1915,7 +1989,13 @@ Assignments and scopes: {json.dumps([{"id": a.assignment_id, "role": a.role.valu
                     role=role,
                     kind=AssignmentKind.CORRECTION,
                     title=g.title,
-                    description=g.description,
+                    description=g.description
+                    + "".join(
+                        f"\n\nFailing check `{c['check_id']}` ({c['status']}): `{c['command']}`\n"
+                        f"Output (tail):\n{c['output_tail'][-2500:]}"
+                        for c in check_info
+                        if c["check_id"] in g.check_ids
+                    ),
                     plan_version=run.plan_approved_version or run.plan_version,
                     allowed_paths=g.allowed_paths,
                     finding_ids=g.finding_ids,
@@ -1971,6 +2051,15 @@ Assignments and scopes: {json.dumps([{"id": a.assignment_id, "role": a.role.valu
             self.status(RunStatus.FAILED, f"stopped by human after escalation: {ap.response}")
             return False
         for a in self.store.list_assignments(self.run_id):
+            if a.kind == AssignmentKind.CONFLICT_RESOLUTION and a.status == AssignmentStatus.FAILED:
+                # Retire it: integration runs again and creates a fresh resolution assignment.
+                self.store.update_assignment(
+                    self.run_id,
+                    a.assignment_id,
+                    status=AssignmentStatus.SUPERSEDED,
+                    error="failed conflict resolution retired on human retry",
+                )
+                continue
             if a.status in (AssignmentStatus.FAILED, AssignmentStatus.BLOCKED) and not a.approval_id:
                 self.store.update_assignment(
                     self.run_id,

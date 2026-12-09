@@ -308,8 +308,11 @@ class StateStore:
                 (rec.status, rec.model_dump_json(), rec.attempt_id),
             )
 
-    def list_attempts(self, run_id: str) -> list[AttemptRecord]:
-        rows = self._conn.execute("SELECT data FROM attempts WHERE run_id=? ORDER BY attempt_id", (run_id,)).fetchall()
+    def list_attempts(self, run_id: str | None) -> list[AttemptRecord]:
+        """Attempts of a run; ``None`` lists invocations made outside a run (e.g. onboarding)."""
+        rows = self._conn.execute(
+            "SELECT data FROM attempts WHERE run_id IS ? ORDER BY attempt_id", (run_id,)
+        ).fetchall()
         return [AttemptRecord.model_validate_json(r["data"]) for r in rows]
 
     # ------------------------------------------------------------------ approvals

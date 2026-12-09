@@ -107,6 +107,22 @@ def embedded_test_config_changed(repo: GitRepo, base_commit: str, rel: str) -> b
     return before != after
 
 
+def _digest(path: Path) -> str | None:
+    import hashlib
+
+    if path.is_symlink():
+        return "symlink:" + os.readlink(path)
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot_changes(worktree: Path, base_commit: str) -> dict[str, str | None]:
+    """Digest of every currently changed path (used to recognise setup-command output later)."""
+    root = Path(worktree).resolve()
+    return {ch.path: _digest(root / ch.path) for ch in GitRepo(root).working_changes(base_commit)}
+
+
 def validate_worktree_changes(
     worktree: Path,
     base_commit: str,
@@ -116,7 +132,15 @@ def validate_worktree_changes(
     *,
     expected_gitdir: str | None = None,
     preapproved: frozenset[str] = frozenset(),
+    setup_baseline: dict[str, str | None] | None = None,
 ) -> ChangeValidation:
+    """Validate every change in the worktree against ``base_commit``.
+
+    ``setup_baseline`` (path -> content digest, from :func:`snapshot_changes`) lists changes the
+    trusted application's setup commands made before the agent started (e.g. a lock file touched by
+    an installer). Such a path is skipped only while it is byte-identical to that snapshot; skipped
+    paths are never committed.
+    """
     root = Path(worktree).resolve()
     repo = GitRepo(root)
     result = ChangeValidation()
@@ -131,6 +155,8 @@ def validate_worktree_changes(
         return result
 
     for ch in repo.working_changes(base_commit):
+        if setup_baseline and ch.path in setup_baseline and setup_baseline[ch.path] == _digest(root / ch.path):
+            continue
         norm = normalize_repo_path(ch.path)
         if norm is None:
             result.violations.append((ch, "path escapes the repository"))

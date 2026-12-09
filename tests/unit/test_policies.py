@@ -406,3 +406,21 @@ def test_tampered_state_and_superseded_integration_block():
 def test_finding_without_evidence_is_never_blocking():
     assert not finding_is_blocking(finding(evidence=""), CFG)
     assert finding_is_blocking(finding(), CFG)
+
+
+def test_literal_directory_patterns_cover_their_contents():
+    # Regression (live run): qa_test_paths ["backend/tests/qa"] denied every QA test file.
+    assert glob_match("backend/tests/qa/test_x.py", "backend/tests/qa")
+    assert glob_match("backend/tests/qa", "backend/tests/qa")
+    assert not glob_match("backend/tests/qa_other/x.py", "backend/tests/qa")
+    r = classify_change(
+        "backend/tests/qa/test_x.py",
+        Role.QA_REVIEWER,
+        ["backend/tests/qa"],
+        parse_config({**BASE_CONFIG, "tests": {**BASE_CONFIG["tests"], "qa_test_paths": ["backend/tests/qa"]}}),
+    )
+    assert r.decision == "allowed"
+    # containment stays conservative for literal (possibly directory) scopes
+    assert pattern_within("backend/api", ["backend/**"])
+    assert pattern_within("backend/app.py", ["backend/app.py"])
+    assert not pattern_within("backend/tests", ["backend/tests/*.py"])
