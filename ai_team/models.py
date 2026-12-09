@@ -46,6 +46,8 @@ class AssignmentStatus(StrEnum):
     BLOCKED = "blocked"
     FAILED = "failed"
     COMPLETED = "completed"
+    #: Belonged to a plan version that a later approved plan replaced; never integrated.
+    SUPERSEDED = "superseded"
 
 
 class AssignmentKind(StrEnum):
@@ -105,7 +107,6 @@ class Severity(StrEnum):
 class FindingStatus(StrEnum):
     OPEN = "open"
     RESOLVED = "resolved"
-    ACCEPTED_EXCEPTION = "accepted_exception"  # waived by a human, never by an agent
 
 
 class ApprovalStatus(StrEnum):
@@ -119,6 +120,8 @@ class ApprovalKind(StrEnum):
     REQUIREMENTS = "requirements"
     PLAN = "plan"
     SENSITIVE_CHANGE = "sensitive_change"
+    #: Independent QA/security tests changed after implementation started.
+    TEST_CHANGE = "test_change"
     ESCALATION = "escalation"
     ONBOARDING_COMMANDS = "onboarding_commands"
     ONBOARDING_PACKAGE = "onboarding_package"
@@ -370,6 +373,9 @@ class QAOnboarding(BaseModel):
     setup_commands: list[str] = Field(default_factory=list)
     qa_test_paths: list[str] = Field(default_factory=list)
     test_config_paths: list[str] = Field(default_factory=list)
+    independent_test_command: str | None = Field(
+        default=None, description="Command that runs ONLY the independent QA tests under qa_test_paths"
+    )
     gaps: list[str] = Field(default_factory=list)
 
 
@@ -379,6 +385,9 @@ class SecurityOnboarding(BaseModel):
     sensitive_paths: list[str] = Field(default_factory=list)
     commands: list[CommandProposal] = Field(default_factory=list)
     security_test_paths: list[str] = Field(default_factory=list)
+    independent_security_test_command: str | None = Field(
+        default=None, description="Command that runs ONLY the independent security tests under security_test_paths"
+    )
     gaps: list[str] = Field(default_factory=list)
 
 
@@ -504,6 +513,8 @@ class AttemptRecord(BaseModel):
     started_at: str = Field(default_factory=utcnow)
     finished_at: str | None = None
     cost_usd: float | None = None
+    #: True when the provider reported no cost and the reserved budget was charged instead.
+    cost_estimated: bool = False
     num_turns: int | None = None
     duration_ms: int | None = None
     usage: dict | None = None

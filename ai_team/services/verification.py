@@ -7,6 +7,7 @@ was skipped, produced no tests, or could not run is never treated as passing.
 from __future__ import annotations
 
 import contextlib
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,11 +46,37 @@ def parse_junit(path: Path) -> JUnitSummary | None:
     return s
 
 
+#: Output that shows the environment lacks a tool or interpreter, as opposed to a failing test.
+_ENVIRONMENT_GAP = re.compile(
+    r"(?m)(^|\s)(/bin/sh|sh|bash|zsh|env|/usr/bin/env|make(\[\d+\])?):( line \d+:| \d+:)? \S+: "
+    r"(command )?not found\s*$"
+    r"|^make(\[\d+\])?: \S+: No such file or directory\s*$"
+    r"|^/usr/bin/env: .*: No such file or directory\s*$"
+    r"|^\S*python[\d.]*: No module named (pytest|pip)\s*$"
+    r"|Executable doesn't exist at \S*ms-playwright"
+    r"|Please run the following command to download new browsers"
+)
+
+
+def environment_gap(output: str) -> str | None:
+    """Return the line showing a missing tool/interpreter, if the output contains one."""
+    m = _ENVIRONMENT_GAP.search(output or "")
+    return m.group(0).strip() if m else None
+
+
 def classify(
-    cmd: VerificationCommand, exit_code: int | None, timed_out: bool, junit: JUnitSummary | None
+    cmd: VerificationCommand,
+    exit_code: int | None,
+    timed_out: bool,
+    junit: JUnitSummary | None,
+    *,
+    output: str = "",
+    start_error: bool = False,
 ) -> tuple[CheckStatus, str]:
     if timed_out:
         return CheckStatus.EXECUTION_ERROR, "timed out"
+    if start_error:
+        return CheckStatus.EXECUTION_ERROR, f"execution environment could not start the command (exit code {exit_code})"
     if cmd.result_format == "junit":
         if junit is None:
             return CheckStatus.EXECUTION_ERROR, "no JUnit report was produced; results cannot be confirmed"
@@ -67,6 +94,9 @@ def classify(
         return CheckStatus.PASSED, "exit code 0"
     if exit_code in (126, 127):
         return CheckStatus.EXECUTION_ERROR, f"exit code {exit_code} (command not found / not executable)"
+    gap = environment_gap(output)
+    if gap:
+        return CheckStatus.EXECUTION_ERROR, f"exit code {exit_code}; environment gap: {gap[:200]}"
     return CheckStatus.FAILED, f"exit code {exit_code}"
 
 
@@ -144,7 +174,9 @@ async def run_check(
             detail=f"could not start: {exc}",
         )
     junit = parse_junit(junit_file) if (junit_file is not None and cmd.result_format == "junit") else None
-    status, detail = classify(cmd, res.exit_code, res.status == "timeout", junit)
+    status, detail = classify(
+        cmd, res.exit_code, res.status == "timeout", junit, output=res.output_tail, start_error=res.status == "error"
+    )
     return CheckResult(
         run_id=run_id,
         check_id=cmd.id,

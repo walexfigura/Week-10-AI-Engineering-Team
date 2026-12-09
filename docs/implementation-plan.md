@@ -99,7 +99,7 @@ and the official documentation pages listed in the brief.
 | 2 | Done | `tests/unit/test_state.py` (incl. cross-process lock) |
 | 3 | Done | `tests/unit/test_policies.py` |
 | 4 | Done | `tests/integration/test_worktrees_permissions.py` |
-| 5 | Done; Docker escape tests written but **skipped** (no daemon) | `tests/unit/test_environments.py`, `tests/integration/test_docker_isolation.py` |
+| 5 | Done; Docker tests executed after the evaluation (initially skipped: no daemon) | `tests/unit/test_environments.py`, `tests/integration/test_docker_isolation.py` |
 | 6 | Done; Claude provider wiring verified against the real CLI with a black-holed API; **no live model calls** | `tests/unit/test_claude_provider.py`, `tests/integration/test_claude_cli_wiring.py` |
 | 7 | Done | `tests/unit/test_scheduler.py` |
 | 8–9 | Done | `tests/end_to_end/test_workflow.py` (24 scenarios) |
@@ -107,4 +107,7 @@ and the official documentation pages listed in the brief.
 | 11 | Done against a bare remote + fake `gh`; not run against github.com | `tests/integration/test_publication.py` |
 | 12 | Done | `tests/unit/test_cli.py`, README, docs/ |
 
-Final run: 133 passed, 4 skipped (Docker), 1 deselected (live).
+First run: 133 passed, 4 skipped (Docker), 1 deselected (live).
+
+After the independent evaluation's corrections (EVAL-001 … EVAL-019): 200 passed, 1 deselected
+(live), with the Docker tests executed against a running daemon. The evaluator's 73 regression tests pass.

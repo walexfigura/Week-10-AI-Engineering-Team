@@ -54,6 +54,7 @@
 │   ├── verification_results/       one log per check per commit, agent command logs
 │   └── session_logs/               per-attempt JSONL transcripts (redacted) and outputs
 ├── workspaces/<run-id>/            base/, <assignment>-a<n>/, integration/, verify-<sha>/
+│                                   (or $AI_TEAM_WORKSPACES_DIR/<run-id>/)
 ├── onboarding/<id>/                facts.json, proposed/, baseline/
 ├── bin/                            generated CLI shim
 └── agent-home/                     isolated HOME for the agent CLI

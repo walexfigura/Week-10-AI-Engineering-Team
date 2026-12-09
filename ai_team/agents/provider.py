@@ -58,6 +58,8 @@ class AgentResult:
     error: str | None = None
     subtype: str | None = None
     tool_denials: list[str] = field(default_factory=list)
+    #: True when ``cost_usd`` is the reserved budget rather than spend reported by the provider.
+    cost_estimated: bool = False
 
     @property
     def ok(self) -> bool:

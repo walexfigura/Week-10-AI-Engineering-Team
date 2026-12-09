@@ -38,7 +38,7 @@ def test_discovery_is_deterministic(tmp_path):
     repo = make_repo(tmp_path, config=False, files=FILES)
     f = discover(GitRepo(repo))
     ids = {c["id"]: c["command"] for c in f.candidate_commands}
-    assert ids["root-test"] == "npm run test" and ids["backend-pytest"] == "cd backend && python -m pytest -q"
+    assert ids["root-test"] == "npm run test" and ids["backend-pytest"] == "cd backend && .venv/bin/python -m pytest -q"
     assert "npm ci" in f.setup_commands and "Python" in f.languages
     assert "frontend/**" in f.suggested_frontend_paths and "backend/**" in f.suggested_backend_paths
     assert "backend/auth/login.py" in f.sensitive_paths

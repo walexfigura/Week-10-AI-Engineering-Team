@@ -13,14 +13,17 @@ Two layers:
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ai_team.configuration import TeamConfig
 from ai_team.models import Role
-from ai_team.policies import PathDecision, classify_change, normalize_repo_path
+from ai_team.policies import PathDecision, classify_change, matches_any, normalize_repo_path
 from ai_team.services.worktrees import ChangedPath, GitRepo
 
 
@@ -46,7 +49,7 @@ def _within(child: Path, parent: Path) -> bool:
         return False
 
 
-def _filesystem_violation(root: Path, rel: str) -> str | None:
+def filesystem_violation(root: Path, rel: str) -> str | None:
     """Detect symlink escapes for a changed path inside ``root``."""
     full = root / rel
     # Parent directories must not resolve outside the worktree.
@@ -60,6 +63,48 @@ def _filesystem_violation(root: Path, rel: str) -> str | None:
         if _within(resolved, root / ".git") or resolved.name == ".git":
             return "symlink points into git metadata"
     return None
+
+
+# --------------------------------------------------------------------------- embedded test config
+
+_TEST_SCRIPT = re.compile(r"test", re.I)
+_PACKAGE_RUNNER_KEYS = ("jest", "vitest", "mocha", "c8", "nyc", "ava", "playwright")
+_PYPROJECT_RUNNER_PREFIXES = ("pytest", "coverage", "tox", "nox", "hatch")
+
+
+def _runner_config(name: str, text: str | None) -> dict | None:
+    """Extract the test-runner-relevant parts of a manifest. None means unparseable."""
+    if text is None:
+        return {}
+    try:
+        if name == "package.json":
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                return None
+            scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+            found = {
+                "scripts": {k: v for k, v in scripts.items() if _TEST_SCRIPT.search(k)},
+                **{k: data[k] for k in _PACKAGE_RUNNER_KEYS if k in data},
+            }
+            return {k: v for k, v in found.items() if v}
+        if name == "pyproject.toml":
+            tool = tomllib.loads(text).get("tool", {})
+            return {k: v for k, v in tool.items() if k.startswith(_PYPROJECT_RUNNER_PREFIXES)}
+    except (ValueError, tomllib.TOMLDecodeError):
+        return None
+    return {}
+
+
+def embedded_test_config_changed(repo: GitRepo, base_commit: str, rel: str) -> bool:
+    """True if a manifest change touches embedded test runner configuration (or cannot be parsed)."""
+    name = rel.rsplit("/", 1)[-1]
+    before = _runner_config(name, repo.show_file(base_commit, rel))
+    full = repo.path / rel
+    after_text = full.read_text(encoding="utf-8", errors="replace") if full.is_file() else None
+    after = _runner_config(name, after_text)
+    if before is None or after is None:
+        return True  # cannot prove the runner configuration is unchanged
+    return before != after
 
 
 def validate_worktree_changes(
@@ -91,11 +136,16 @@ def validate_worktree_changes(
             result.violations.append((ch, "path escapes the repository"))
             continue
         if ch.status != "D":
-            fs = _filesystem_violation(root, norm)
+            fs = filesystem_violation(root, norm)
             if fs:
                 result.violations.append((ch, fs))
                 continue
-        decision = classify_change(norm, role, allowed_paths, config, preapproved=preapproved)
+        embedded = None
+        if matches_any(norm, config.tests.embedded_test_config_paths):
+            embedded = embedded_test_config_changed(repo, base_commit, norm)
+        decision = classify_change(
+            norm, role, allowed_paths, config, preapproved=preapproved, embedded_test_config_changed=embedded
+        )
         if decision.decision == "allowed":
             result.accepted.append(ch)
         elif decision.decision == "needs_approval":
@@ -119,6 +169,39 @@ def _tool_path(tool_name: str, tool_input: dict[str, Any]) -> str | None:
     return None
 
 
+#: Inputs that are content or search expressions, never filesystem locations.
+_NON_PATH_KEYS = {"content", "old_string", "new_string", "edits", "new_source", "pattern"}
+#: Inputs that are glob patterns interpreted relative to a directory.
+_GLOB_KEYS = {("Glob", "pattern"), ("Grep", "glob")}
+
+
+def _looks_like_escape(value: str) -> bool:
+    v = value.strip()
+    return (
+        v.startswith(("/", "~", "\\"))
+        or re.match(r"^[A-Za-z]:", v) is not None
+        or ".." in v.replace("\\", "/").split("/")
+    )
+
+
+def _escaping_input(tool_name: str, tool_input: dict[str, Any]) -> str | None:
+    """Deny inputs that could address files outside the workspace without a recognised path key."""
+    for key, value in tool_input.items():
+        if not isinstance(value, str) or not value:
+            continue
+        if (tool_name, key) in _GLOB_KEYS:
+            if _looks_like_escape(value):
+                return f"{key} '{value}' must be relative to your workspace (no absolute, '~' or '..' patterns)"
+            continue
+        if key in _NON_PATH_KEYS:
+            continue
+        if value.strip().startswith("~"):
+            return f"{key} '{value}': home-relative paths are not allowed"
+        if key not in ("file_path", "path", "notebook_path") and _looks_like_escape(value):
+            return f"{key} '{value}' looks like a path outside your workspace"
+    return None
+
+
 @dataclass
 class ToolGuard:
     """Decide tool calls for one agent invocation; records denials for the attempt record."""
@@ -136,6 +219,9 @@ class ToolGuard:
         if tool_name not in self.allowed_tools:
             return f"tool {tool_name} is not available to {self.role.value}"
         if tool_name in READ_TOOLS or tool_name in WRITE_TOOLS:
+            escape = _escaping_input(tool_name, tool_input)
+            if escape:
+                return escape
             raw = _tool_path(tool_name, tool_input)
             if raw is None:
                 if tool_name in WRITE_TOOLS:

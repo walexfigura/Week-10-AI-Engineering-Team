@@ -136,15 +136,31 @@ Each command runs in a fresh container with these protections:
 - only the worktree mounted, with its `.git` pointer read-only
 - no credentials and no Docker socket
 
-If Docker is unavailable, commands are **not run**, checks are recorded as `not_run`, and the
-run pauses. For a repository you fully trust you may opt in to host execution, which is **not
-isolated**:
+If Docker or the sandbox image is unavailable, commands are **not run**, checks are recorded
+as `not_run`, and the run pauses. Build the image once (Python 3.12, Node 20.19, git):
+
+```bash
+docker build -t ai-team-sandbox:latest -f templates/sandbox.Dockerfile templates
+```
+
+For a repository you fully trust you may opt in to host execution, which is **not isolated**:
 
 ```yaml
 execution:
   isolation: local_trusted
   isolated_environment_required: false
 ```
+
+`local_trusted` voids more than isolation: tests and builds run as your user and can rewrite
+the run state itself (approvals, findings, check results). The application detects a changed
+config snapshot, and keeps **agent** commands off the host unless you also set
+`allow_agent_commands_on_host: true`, but the approval and verification guarantees in this README
+only hold in Docker mode.
+
+Independent tests only count when they are executed. A run is never ready for review unless
+`tests.independent_test_command` runs the QA tests (onboarding proposes it). Security tests
+are written only when `tests.independent_security_test_command` can run them; otherwise the
+pull request says that none were written.
 
 ## Usage
 
@@ -316,9 +332,11 @@ ANTHROPIC_API_KEY=... pytest -m live tests/live -q   # ONE real, paid call cappe
 ruff check . && ruff format --check .
 ```
 
-Most recent local result (macOS, Python 3.12.11): **133 passed, 4 skipped, 1 deselected** in
-2m26s. The 4 skipped tests are the Docker tests, because no Docker daemon was running. The
-deselected test is the opt-in live test.
+Most recent local result (macOS, Python 3.12.11, Docker daemon running with the image built
+from `templates/sandbox.Dockerfile`): **200 passed, 1 deselected** in 3m19s. That is 126 unit,
+28 integration (including the 4 Docker sandbox tests) and 46 end-to-end tests. The deselected
+test is the opt-in live test, which has never been run. The independent evaluation's 73
+regression tests also pass against this revision.
 
 ## Repository layout
 

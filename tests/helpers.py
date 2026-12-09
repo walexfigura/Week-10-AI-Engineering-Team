@@ -18,6 +18,7 @@ BASE_CONFIG = {
         "qa_test_paths": ["tests/qa/**"],
         "security_test_paths": ["tests/security/**"],
         "independent_test_command": "sh tests/qa/run.sh",
+        "independent_security_test_command": "sh tests/security/run.sh",
     },
     "verification": {"commands": [{"id": "unit", "kind": "unit", "command": "sh check.sh"}]},
 }
@@ -41,6 +42,7 @@ def make_repo(
         "frontend/app.js": "export const hi = () => 'hi';\n",
         "check.sh": "#!/bin/sh\nexit 0\n",
         "tests/qa/run.sh": "#!/bin/sh\nexit 0\n",
+        "tests/security/run.sh": "#!/bin/sh\nexit 0\n",
     }
     for rel, content in {**(default_files if defaults else {}), **(files or {})}.items():
         p = repo / rel

@@ -80,7 +80,7 @@ def test_happy_path_interactive(harness):
             assert "[MOCKED] completed ENG-01" not in c.prompt
         assert c.resume_session_id is None
     checks = harness.store.list_checks(run.run_id, run.integrated_commit, phase="verification")
-    assert {c.check_id for c in checks} == {"unit", "independent-tests"}
+    assert {c.check_id for c in checks} == {"unit", "independent-tests", "independent-security-tests"}
     assert all(c.status == CheckStatus.PASSED and c.commit_sha == run.integrated_commit for c in checks)
     assert harness.store.list_checks(run.run_id, phase="pre_implementation")
     pr = (harness.store.run_dir(run.run_id) / "pull_request.md").read_text()

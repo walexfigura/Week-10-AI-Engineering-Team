@@ -43,7 +43,7 @@ from ai_team.models import (
     Role,
     SecurityOnboarding,
 )
-from ai_team.policies import matches_any
+from ai_team.policies import matches_any, static_prefix
 from ai_team.services.environments import IsolationUnavailableError, get_environment
 from ai_team.services.verification import run_checks
 from ai_team.services.worktrees import GitRepo
@@ -107,10 +107,28 @@ class RepositoryFacts:
     suggested_backend_paths: list[str] = field(default_factory=list)
     sensitive_paths: list[str] = field(default_factory=list)
     top_level: list[str] = field(default_factory=list)
+    #: Test runner configuration files found in the repository (protected from engineers).
+    test_config_files: list[str] = field(default_factory=list)
+    #: Directories with a Python project and how its interpreter is reached after setup.
+    python_projects: dict[str, str] = field(default_factory=dict)
+    #: Directories with a package.json and the JavaScript test runner they use (vitest/jest).
+    js_test_runners: dict[str, str] = field(default_factory=dict)
 
 
 def _cmd(id_: str, kind: str, command: str, rationale: str) -> dict:
     return {"id": id_, "kind": kind, "command": command, "required": True, "rationale": rationale}
+
+
+def _python_setup(d: str, files: list[str], repo: GitRepo) -> str:
+    """Create a workspace virtualenv and install the project's declared (dev) dependencies."""
+    base = "" if d == "." else d + "/"
+    venv = "python -m venv .venv && .venv/bin/python -m pip install -q"
+    for req in ("requirements-dev.txt", "requirements_dev.txt", "dev-requirements.txt", "requirements.txt"):
+        if base + req in files:
+            return f"{venv} -r {req}"
+    text = repo.show_file("HEAD", base + "pyproject.toml") or ""
+    extra = "[dev]" if re.search(r"(?m)^\s*dev\s*=\s*\[", text) else ""
+    return f"{venv} -e '.{extra}'" if extra else f"{venv} -e ."
 
 
 def discover(repo: GitRepo, config: TeamConfig | None = None) -> RepositoryFacts:
@@ -161,6 +179,21 @@ def discover(repo: GitRepo, config: TeamConfig | None = None) -> RepositoryFacts
     cfg = config or TeamConfig()
     facts.sensitive_paths = [f for f in files if matches_any(f, cfg.security.triggers.paths)][:30]
 
+    runner_config = re.compile(
+        r"(^|/)(pytest\.ini|tox\.ini|conftest\.py|noxfile\.py|\.coveragerc|(jest|vitest|vite|playwright)\.config\.[^/]+"
+        r"|vitest\.workspace\.[^/]+|karma\.conf\.[^/]+|\.mocharc[^/]*|setupTests\.[^/]+)$"
+    )
+    facts.test_config_files = sorted(f for f in files if runner_config.search(f))[:50]
+    # A repository-provided verification script is the most faithful description of "the checks".
+    for script in ("scripts/verify.sh", "scripts/check.sh", "scripts/ci.sh", "verify.sh"):
+        if script in files:
+            first = (repo.show_file("HEAD", script) or "").split("\n", 1)[0]
+            shell = "bash" if "bash" in first else "sh"
+            facts.candidate_commands.append(
+                _cmd("verify-script", "other", f"{shell} {script}", f"repository verification script {script}")
+            )
+            break
+
     for m in facts.manifests:
         d = str(Path(m).parent)
         prefix = "" if d == "." else f"cd {d} && "
@@ -184,6 +217,15 @@ def discover(repo: GitRepo, config: TeamConfig | None = None) -> RepositoryFacts
                 "npm": "npm ci",
             }[runner]
             facts.setup_commands.append(prefix + install)
+            try:
+                pkg = json.loads(text) or {}
+            except json.JSONDecodeError:
+                pkg = {}
+            deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+            for js_runner in ("vitest", "jest"):
+                if js_runner in deps:
+                    facts.js_test_runners[d] = js_runner
+                    break
             tag = re.sub(r"[^a-z0-9]+", "-", d.lower()).strip("-") or "root"
             for script, kind in (
                 ("build", "build"),
@@ -200,19 +242,29 @@ def discover(repo: GitRepo, config: TeamConfig | None = None) -> RepositoryFacts
             low = text.lower()
             has_tests = any(t.endswith(".py") for t in tests)
             tag = re.sub(r"[^a-z0-9]+", "-", d.lower()).strip("-") or "py"
+            # Install into a virtual environment inside the workspace, so commands run the same
+            # way in the sandbox container as on a developer machine.
+            if d not in facts.python_projects:
+                facts.setup_commands.append(prefix + _python_setup(d, files, repo))
+                facts.python_projects[d] = ".venv/bin/python"
+            py = facts.python_projects[d]
             if "pytest" in low or has_tests:
                 facts.candidate_commands.append(
                     _cmd(
                         f"{tag}-pytest",
                         "unit",
-                        f"{prefix}python -m pytest -q",
+                        f"{prefix}{py} -m pytest -q",
                         f"pytest referenced in {m} or Python tests present",
                     )
                 )
             if "ruff" in low:
-                facts.candidate_commands.append(_cmd(f"{tag}-ruff", "lint", f"{prefix}ruff check .", f"ruff in {m}"))
+                facts.candidate_commands.append(
+                    _cmd(f"{tag}-ruff", "lint", f"{prefix}{py} -m ruff check .", f"ruff in {m}")
+                )
             if "mypy" in low:
-                facts.candidate_commands.append(_cmd(f"{tag}-mypy", "typecheck", f"{prefix}mypy .", f"mypy in {m}"))
+                facts.candidate_commands.append(
+                    _cmd(f"{tag}-mypy", "typecheck", f"{prefix}{py} -m mypy .", f"mypy in {m}")
+                )
         elif name == "go.mod":
             facts.candidate_commands += [
                 _cmd("go-test", "unit", f"{prefix}go test ./...", "go module"),
@@ -248,6 +300,26 @@ def discover(repo: GitRepo, config: TeamConfig | None = None) -> RepositoryFacts
     facts.candidate_commands = unique
     facts.setup_commands = list(dict.fromkeys(facts.setup_commands))
     return facts
+
+
+def independent_command(facts: RepositoryFacts, paths: list[str]) -> str | None:
+    """Deterministically propose a command that runs only the tests under ``paths``."""
+    if not paths:
+        return None
+    target = static_prefix(paths[0]).rstrip("/")
+    if not target:
+        return None
+    # The nearest project directory that contains the test directory.
+    candidates = sorted(set(facts.python_projects) | set(facts.js_test_runners), key=len, reverse=True)
+    for d in candidates:
+        if d == "." or target == d or target.startswith(d + "/"):
+            rel = target if d == "." else target[len(d) + 1 :] or "."
+            prefix = "" if d == "." else f"cd {d} && "
+            if d in facts.python_projects:
+                return f"{prefix}{facts.python_projects[d]} -m pytest -q {rel}"
+            runner = facts.js_test_runners[d]
+            return f"{prefix}npx {runner} run {rel}" if runner == "vitest" else f"{prefix}npx jest {rel}"
+    return None
 
 
 @dataclass
@@ -411,7 +483,11 @@ class OnboardingService:
             "onboard_qa",
             "Investigate the testing infrastructure and testability: frameworks, test/build/typecheck/lint commands, "
             "required test databases/services, setup commands and known failures. Propose verification commands only "
-            "if they exist in the repository. Recommend where independent QA tests should live.\n\n" + common,
+            "if they exist in the repository. Recommend where independent QA tests should live (qa_test_paths), "
+            "list every test runner configuration file (test_config_paths), and propose independent_test_command: "
+            "a command that runs ONLY the tests under qa_test_paths, inside the sandbox after the setup commands. "
+            "Commands run in a container with Python 3.12, Node 20 and git; dependencies come only from setup "
+            "commands (for example a .venv inside the workspace), never from the host.\n\n" + common,
             checkout,
             context=ctx,
         )
@@ -423,8 +499,9 @@ class OnboardingService:
                 Role.SECURITY_ENGINEER,
                 "onboard_security",
                 "Investigate authentication, authorization, data isolation, sensitive data handling, secret management, "
-                "and existing security scanning. Propose security guidelines and existing security commands.\n\n"
-                + common,
+                "and existing security scanning. Propose security guidelines and existing security commands, where "
+                "independent security tests should live (security_test_paths), and independent_security_test_command: "
+                "a command that runs ONLY those tests.\n\n" + common,
                 checkout,
                 context=ctx,
             )
@@ -531,6 +608,29 @@ class OnboardingService:
             if sec.security_test_paths:
                 data["tests"]["security_test_paths"] = sec.security_test_paths
             gaps += sec.gaps
+        if facts.test_config_files:
+            data["tests"]["test_config_paths"] = sorted(
+                set(data["tests"]["test_config_paths"]) | set(facts.test_config_files)
+            )
+        tests = data["tests"]
+        if not tests.get("independent_test_command"):
+            tests["independent_test_command"] = (qa.independent_test_command if qa else None) or (
+                independent_command(facts, tests["qa_test_paths"])
+            )
+        if not tests.get("independent_security_test_command"):
+            tests["independent_security_test_command"] = (sec.independent_security_test_command if sec else None) or (
+                independent_command(facts, tests["security_test_paths"])
+            )
+        if not tests["independent_test_command"]:
+            gaps.append(
+                "no command runs the independent QA tests (tests.independent_test_command); "
+                "runs cannot become ready for review until one is configured"
+            )
+        if not tests["independent_security_test_command"]:
+            gaps.append(
+                "no command runs the independent security tests (tests.independent_security_test_command); "
+                "runs that write security tests cannot become ready until one is configured"
+            )
         if not data["verification"]["commands"]:
             proposals = [c.model_dump() for c in (qa.commands if qa else [])] + [
                 c.model_dump() for c in (sec.commands if sec else [])
@@ -608,6 +708,11 @@ class OnboardingService:
             self.on_event("baseline", f"{r.check_id}: {r.status.value} ({r.detail})")
             if r.status == CheckStatus.FAILED:
                 gaps.append(f"baseline check '{r.check_id}' fails before any change (pre-existing): {r.detail}")
+            elif r.status == CheckStatus.EXECUTION_ERROR:
+                gaps.append(
+                    f"environment gap: baseline check '{r.check_id}' could not run in the configured execution "
+                    f"environment ({r.detail}); this is not a test failure"
+                )
             elif r.status != CheckStatus.PASSED:
                 gaps.append(f"baseline check '{r.check_id}' is {r.status.value}")
         return results

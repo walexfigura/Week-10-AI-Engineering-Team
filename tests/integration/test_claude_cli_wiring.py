@@ -41,6 +41,8 @@ def test_real_cli_session_exposes_only_intended_tools(tmp_path, blackholed):
         {
             **BASE_CONFIG,
             "agents": {"provider": "claude", "max_turns_per_invocation": 2, "invocation_timeout_seconds": 30},
+            # local_trusted disables agent commands unless explicitly allowed; this test checks the wiring.
+            "execution": {**BASE_CONFIG["execution"], "allow_agent_commands_on_host": True},
         }
     )
     store = StateStore(tmp_path / "state")

@@ -33,6 +33,7 @@ from ai_team.models import (
 )
 from ai_team.orchestrator import Orchestrator, RunError, compute_readiness, create_run
 from ai_team.policies import finding_is_blocking
+from ai_team.services.worktrees import GitRepo
 from ai_team.state import RunLockedError, StateError, StateStore
 
 app = typer.Typer(
@@ -103,6 +104,8 @@ class CliApprover:
                 title=f"[bold yellow]Decision required[/] {approval.approval_id} ({approval.kind.value})",
             )
         )
+        if approval.kind == ApprovalKind.TEST_CHANGE and approval.proposal.get("diff"):
+            console.print(Panel(approval.proposal["diff"][:6000], title="Proposed change to independent tests"))
         if self.auto_yes and approval.kind in (ApprovalKind.ONBOARDING_COMMANDS, ApprovalKind.ONBOARDING_PACKAGE):
             console.print("[dim]--yes given: approved by the invoking human[/]")
             return True, "approved via --yes", self.identity + ":--yes"
@@ -307,6 +310,10 @@ def run(
         _fail("--mode must be interactive or autonomous")
     store = _store(state_dir)
     repo = repo.resolve()
+    if not repo.is_dir():
+        _fail(f"{repo} does not exist or is not a directory")
+    if not GitRepo.is_repository(repo):
+        _fail(f"{repo} is not a git repository")
     try:
         config = load_repo_config(repo)
     except ConfigError as exc:

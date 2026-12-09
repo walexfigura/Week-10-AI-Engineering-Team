@@ -9,16 +9,39 @@ from ai_team.models import (
     Approval,
     ApprovalKind,
     ApprovalStatus,
+    AssignmentKind,
+    CheckStatus,
     FindingStatus,
     Role,
     RunRecord,
     RunStatus,
     utcnow,
 )
-from ai_team.policies import ReadinessReport
+from ai_team.policies import ReadinessReport, matches_any
 from ai_team.services.github import GitHubClient, GitHubError
 from ai_team.services.worktrees import GitRepo
 from ai_team.state import StateStore
+
+
+def independent_tests_changed_after_implementation(
+    store: StateStore, run: RunRecord
+) -> list[tuple[str, list[str], str | None]]:
+    """Correction assignments that modified independent QA/security tests: (id, files, approval id)."""
+    config = config_from_snapshot(run.config_json)
+    paths = config.tests.qa_test_paths + config.tests.security_test_paths
+    approvals = {
+        a.proposal.get("assignment_id"): a.approval_id
+        for a in store.list_approvals(run.run_id)
+        if a.kind == ApprovalKind.TEST_CHANGE and a.status == ApprovalStatus.APPROVED
+    }
+    out = []
+    for a in store.list_assignments(run.run_id):
+        if a.kind != AssignmentKind.CORRECTION:
+            continue
+        files = [f for f in a.modified_files if matches_any(f, paths)]
+        if files:
+            out.append((a.assignment_id, files, approvals.get(a.assignment_id)))
+    return out
 
 
 def render_pull_request(store: StateStore, run: RunRecord, readiness: ReadinessReport, summary: dict | None) -> str:
@@ -45,10 +68,24 @@ def render_pull_request(store: StateStore, run: RunRecord, readiness: ReadinessR
         lines.append(f"Closes #{t.issue_number}" if t.source == "github" else f"Issue {t.issue_number}")
     lines += [f"**{t.title}**", "", (t.description or "_(no description)_").strip(), ""]
     lines += ["## Implementation summary", "", s.get("implementation_summary") or plan.get("approach", "_n/a_"), ""]
-    lines += ["## Acceptance criteria and verification", "", "| ID | Criterion | Independent tests |", "|---|---|---|"]
+    independent = latest.get("independent-tests")
+    executed = (
+        f"{independent.status.value} (`independent-tests` at `{(run.integrated_commit or '')[:12]}`)"
+        if independent is not None and independent.status != CheckStatus.NOT_RUN
+        else "**not executed**"
+    )
+    lines += [
+        "## Acceptance criteria and verification",
+        "",
+        "Planned test cases come from the QA test plan; the execution column is the recorded result of the "
+        "independent test command, not the plan.",
+        "",
+        "| ID | Criterion | Planned test cases | Independent test execution |",
+        "|---|---|---|---|",
+    ]
     for ac in req.get("acceptance_criteria", []):
         tcs = [tc["test_case_id"] for tc in test_cases if ac["id"] in tc.get("acceptance_criteria", [])]
-        lines.append(f"| {ac['id']} | {ac['description']} | {', '.join(tcs) or '—'} |")
+        lines.append(f"| {ac['id']} | {ac['description']} | {', '.join(tcs) or '—'} | {executed if tcs else '—'} |")
     lines += [
         "",
         "## Automated check results",
@@ -82,17 +119,22 @@ def render_pull_request(store: StateStore, run: RunRecord, readiness: ReadinessR
     finding_section(Role.SECURITY_ENGINEER, "Security review findings and resolutions")
     if run.security_required:
         lines += ["", "Security review was required because: " + "; ".join(run.security_reasons)]
-    lines += ["", "## Outstanding issues and approved exceptions", ""]
+    lines += ["", "## Outstanding issues", ""]
     outstanding = [f for f in findings if f.status == FindingStatus.OPEN]
-    exceptions = [f for f in findings if f.status == FindingStatus.ACCEPTED_EXCEPTION]
     for f in outstanding:
         lines.append(f"- {f.finding_id} ({f.severity.value}, {f.confidence}): {f.description[:200]}")
-    for f in exceptions:
-        lines.append(f"- Approved exception {f.finding_id}: {f.resolution}")
+    for b in readiness.blockers:
+        lines.append(f"- BLOCKER: {b}")
     for n in readiness.notes:
         lines.append(f"- {n}")
-    if not (outstanding or exceptions or readiness.notes):
+    if not (outstanding or readiness.blockers or readiness.notes):
         lines.append("None.")
+    changed_tests = independent_tests_changed_after_implementation(store, run)
+    if changed_tests:
+        lines += ["", "## Independent tests changed after implementation", ""]
+        lines.append("These QA/security tests were modified by a correction, after the implementation existed:")
+        for aid, files, approval in changed_tests:
+            lines.append(f"- `{aid}`: {', '.join(files)} (human approval {approval or 'missing'})")
     lines += ["", "## Technical changes", ""]
     for tc in s.get("technical_changes") or []:
         lines.append(f"- {tc}")

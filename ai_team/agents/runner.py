@@ -92,7 +92,7 @@ class AgentRunner:
     ) -> AgentResult:
         tools = registry.tools_for(role, purpose)  # raises for invalid role/purpose
         writable = registry.can_write(role, purpose)
-        if not registry.can_run_commands(role, purpose) or not self.config.execution.agent_commands_enabled:
+        if not registry.can_run_commands(role, purpose) or not self.config.execution.agent_commands_allowed():
             command_runner = None
         output_model = OUTPUT_MODELS[purpose]
         system_prompt = registry.load_instructions(role) + "\n" + registry.GUARDRAILS
@@ -130,16 +130,24 @@ class AgentRunner:
         except asyncio.CancelledError:
             attempt.status = "cancelled"
             attempt.error = "cancelled"
+            if self.provider.name != "mock":
+                attempt.cost_usd, attempt.cost_estimated = budget, True
             raise
         except Exception as exc:  # provider bug or unexpected failure – record, never crash silently
             result = AgentResult(status="failed", error=f"{type(exc).__name__}: {exc}")
         finally:
             async with self._lock:
                 self._reserved -= budget
+            if result is not None and result.cost_usd is None and self.provider.name != "mock":
+                # The CLI ended without reporting spend (timeout, crash, cancellation). Charge the
+                # full reservation so later invocations never see more budget than really remains.
+                result.cost_usd = budget
+                result.cost_estimated = True
             if result is not None:
                 attempt.status = result.status
                 attempt.session_id = result.session_id
                 attempt.cost_usd = result.cost_usd
+                attempt.cost_estimated = result.cost_estimated
                 attempt.num_turns = result.num_turns
                 attempt.duration_ms = result.duration_ms
                 attempt.usage = result.usage
@@ -147,10 +155,11 @@ class AgentRunner:
                 attempt.tool_denials = result.tool_denials
             attempt.log_path = str(log_path)
             self.store.finish_attempt(attempt)
-            if self.run_id and result is not None and result.cost_usd:
+            charged = result.cost_usd if result is not None else attempt.cost_usd
+            if self.run_id and charged:
                 with self.store.tx():
                     run = self.store.get_run(self.run_id)
-                    self.store.update_run(self.run_id, total_cost_usd=round(run.total_cost_usd + result.cost_usd, 6))
+                    self.store.update_run(self.run_id, total_cost_usd=round(run.total_cost_usd + charged, 6))
         if self.run_id:
             out_name = f"session_logs/attempt-{attempt.attempt_id:04d}-output.json"
             self.store.write_artifact(

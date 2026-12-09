@@ -19,6 +19,7 @@ from ai_team.policies import (
     ReadinessInput,
     classify_change,
     evaluate_readiness,
+    finding_is_blocking,
     glob_match,
     pattern_within,
     security_review_reasons,
@@ -81,14 +82,51 @@ def test_read_only_and_reviewer_roles():
 
 
 def test_dependency_and_database_policies():
-    assert d("backend/package.json").decision == "needs_approval"
-    assert d("backend/package.json", pre=frozenset({"dependencies"})).decision == "allowed"
+    assert d("backend/requirements.txt").decision == "needs_approval"
+    assert d("backend/requirements.txt", pre=frozenset({"dependencies"})).decision == "allowed"
     assert d("backend/migrations/001.sql").decision == "needs_approval"
     forbidding = parse_config(
         {**BASE_CONFIG, "permissions": {"new_dependencies": "forbidden", "database_changes": "forbidden"}}
     )
-    assert d("backend/package.json", cfg=forbidding).decision == "denied"
+    assert d("backend/requirements.txt", cfg=forbidding).decision == "denied"
     assert d("backend/migrations/001.sql", cfg=forbidding).decision == "denied"
+
+
+def em(path, changed, pre=frozenset()):
+    return classify_change(
+        path, Role.BACKEND_ENGINEER, ["backend/**"], CFG, preapproved=pre, embedded_test_config_changed=changed
+    )
+
+
+def test_manifests_that_embed_test_runner_config():
+    # Path only (content unknown): a human must decide, and the approval says it is test config.
+    for path in ("backend/pyproject.toml", "backend/package.json"):
+        assert (em(path, None).decision, em(path, None).category) == ("needs_approval", "test_config")
+    # The runner configuration inside it changed: denied for engineers, even with pre-approval.
+    assert em("backend/pyproject.toml", True, frozenset({"dependencies"})).decision == "denied"
+    assert em("backend/package.json", True).category == "test_config"
+    # Provably unchanged runner configuration: an ordinary dependency-manifest change.
+    assert em("backend/package.json", False).category == "dependencies"
+    assert em("backend/package.json", False, frozenset({"dependencies"})).decision == "allowed"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "backend/pytest.ini",
+        "backend/tox.ini",
+        "backend/setup.cfg",
+        "frontend/vite.config.ts",
+        "frontend/vitest.config.ts",
+        "frontend/src/setupTests.ts",
+        "frontend/jest.config.js",
+        "frontend/.mocharc.yml",
+        "frontend/karma.conf.js",
+    ],
+)
+def test_nested_test_runner_config_is_protected(path):
+    r = classify_change(path, Role.FRONTEND_ENGINEER, ["backend/**", "frontend/**"], CFG)
+    assert (r.decision, r.category) == ("denied", "test_config")
 
 
 def pa(aid, role="backend_engineer", deps=(), scope=("backend/**",), acs=()):
@@ -150,7 +188,7 @@ C1, C2 = "a" * 40, "b" * 40
 H = "hash"
 
 
-def check(cid, status, commit=C1, h=H, phase="verification", failed=()):
+def check(cid, status, commit=C1, h=H, phase="verification", failed=(), total=None):
     return CheckResult(
         run_id="r",
         check_id=cid,
@@ -164,6 +202,7 @@ def check(cid, status, commit=C1, h=H, phase="verification", failed=()):
         finished_at="t",
         duration_seconds=0,
         failed_tests=list(failed),
+        tests_total=total,
     )
 
 
@@ -214,7 +253,11 @@ def inp(**kw):
                 result_commit=C1,
             )
         ],
-        checks=[check("unit", CheckStatus.PASSED), check("independent-tests", CheckStatus.PASSED)],
+        checks=[
+            check("unit", CheckStatus.PASSED),
+            check("independent-tests", CheckStatus.PASSED),
+            check("independent-security-tests", CheckStatus.PASSED),
+        ],
         baseline_checks=[],
         findings=[],
         approvals=[approval("requirements"), approval("plan")],
@@ -294,18 +337,72 @@ def test_baseline_failures_only_tolerated_by_explicit_policy_and_same_tests():
         {
             **BASE_CONFIG,
             "verification": {"commands": [{"id": "unit", "command": "x", "allow_baseline_failures": True}]},
-            "tests": {"qa_test_paths": ["tests/qa/**"]},
         }
     )
-    base = [check("unit", CheckStatus.FAILED, commit=C2, phase="baseline", failed=["t::old"])]
-    same = inp(config=cfg, checks=[check("unit", CheckStatus.FAILED, failed=["t::old"])], baseline_checks=base)
+    ind = [check("independent-tests", CheckStatus.PASSED), check("independent-security-tests", CheckStatus.PASSED)]
+    base = [check("unit", CheckStatus.FAILED, commit=C2, phase="baseline", failed=["t::old"], total=5)]
+    same = inp(
+        config=cfg, checks=[check("unit", CheckStatus.FAILED, failed=["t::old"], total=5), *ind], baseline_checks=base
+    )
     assert evaluate_readiness(same).ready
     new_failure = inp(
-        config=cfg, checks=[check("unit", CheckStatus.FAILED, failed=["t::old", "t::new"])], baseline_checks=base
+        config=cfg,
+        checks=[check("unit", CheckStatus.FAILED, failed=["t::old", "t::new"], total=6), *ind],
+        baseline_checks=base,
     )
     assert not evaluate_readiness(new_failure).ready
     not_allowed = inp(
-        checks=[check("unit", CheckStatus.FAILED, failed=["t::old"]), check("independent-tests", CheckStatus.PASSED)],
+        checks=[check("unit", CheckStatus.FAILED, failed=["t::old"], total=5), *ind],
         baseline_checks=base,
     )
     assert not evaluate_readiness(not_allowed).ready
+    # Exit-code results cannot show that the failures are the same ones: never tolerated.
+    exit_code_base = [check("unit", CheckStatus.FAILED, commit=C2, phase="baseline")]
+    exit_code = inp(config=cfg, checks=[check("unit", CheckStatus.FAILED), *ind], baseline_checks=exit_code_base)
+    assert not evaluate_readiness(exit_code).ready
+
+
+def test_security_tests_written_but_never_executed_block():
+    cfg = parse_config({**BASE_CONFIG, "tests": {**BASE_CONFIG["tests"], "independent_security_test_command": None}})
+    sec = Assignment(
+        run_id="r",
+        assignment_id="SEC-TESTS",
+        role=Role.SECURITY_ENGINEER,
+        kind="security_tests",
+        title="t",
+        description="d",
+        plan_version=1,
+        status=AssignmentStatus.COMPLETED,
+        result_commit=C1,
+        modified_files=["tests/security/test_x.py"],
+    )
+    r = evaluate_readiness(inp(config=cfg, assignments=[*inp().assignments, sec]))
+    assert any("security tests were written but are never executed" in b for b in r.blockers)
+
+
+def test_missing_independent_test_command_blocks():
+    cfg = parse_config({**BASE_CONFIG, "tests": {"qa_test_paths": ["tests/qa/**"]}})
+    r = evaluate_readiness(inp(config=cfg))
+    assert any("independent_test_command is not configured" in b for b in r.blockers)
+
+
+def test_tampered_state_and_superseded_integration_block():
+    assert "run state tampered" in evaluate_readiness(inp(integrity_errors=["hash mismatch"])).blockers[0]
+    old = Assignment(
+        run_id="r",
+        assignment_id="OLD",
+        role=Role.BACKEND_ENGINEER,
+        title="t",
+        description="d",
+        plan_version=1,
+        status=AssignmentStatus.SUPERSEDED,
+    )
+    r = evaluate_readiness(inp(assignments=[*inp().assignments, old], integrated_assignments=["A", "OLD"]))
+    assert r.blockers == ["integrated assignment OLD belongs to a superseded plan"]
+    stale = inp(plan_approved_version=2, plan_current_version=2, integrated_assignments=["A"])
+    assert any("belongs to plan v1" in b for b in evaluate_readiness(stale).blockers)
+
+
+def test_finding_without_evidence_is_never_blocking():
+    assert not finding_is_blocking(finding(evidence=""), CFG)
+    assert finding_is_blocking(finding(), CFG)

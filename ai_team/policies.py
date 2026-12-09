@@ -20,6 +20,7 @@ from ai_team.models import (
     Approval,
     ApprovalStatus,
     Assignment,
+    AssignmentKind,
     AssignmentStatus,
     CheckResult,
     CheckStatus,
@@ -138,11 +139,16 @@ def classify_change(
     config: TeamConfig,
     *,
     preapproved: frozenset[str] = frozenset(),
+    embedded_test_config_changed: bool | None = None,
 ) -> PathDecision:
     """Decide whether ``role`` may change ``path`` within an assignment scope.
 
     ``preapproved`` may contain "dependencies" and/or "database" when a human approved a plan
     that declared such changes.
+
+    ``embedded_test_config_changed`` describes a change to a file that can embed test runner
+    configuration (``tests.embedded_test_config_paths``): True if the runner configuration
+    inside it changed, False if it provably did not, None if unknown (path-only decision).
     """
     norm = normalize_repo_path(path)
     if norm is None:
@@ -171,6 +177,18 @@ def classify_change(
             )
         if matches_any(norm, tests.test_config_paths):
             return PathDecision(norm, "denied", "test runner configuration is protected", "test_config")
+        if matches_any(norm, tests.embedded_test_config_paths):
+            if embedded_test_config_changed is None:
+                return PathDecision(
+                    norm,
+                    "needs_approval",
+                    "file can carry test runner configuration (and dependencies); a human must review the change",
+                    "test_config",
+                )
+            if embedded_test_config_changed:
+                return PathDecision(
+                    norm, "denied", "changes test runner configuration embedded in this file", "test_config"
+                )
 
     if not matches_any(norm, allowed_paths):
         return PathDecision(norm, "denied", "outside the assignment's allowed modification scope", "scope")
@@ -354,6 +372,8 @@ def security_review_reasons(
 def finding_is_blocking(finding: Finding, config: TeamConfig) -> bool:
     if finding.status != FindingStatus.OPEN:
         return False
+    if not finding.evidence.strip():
+        return False  # a claim without evidence never drives correction work
     severe = finding.severity.value in config.verification.blocking_severities
     if finding.confidence == "suspected" and not config.verification.block_on_suspected:
         return False
@@ -383,6 +403,12 @@ class ReadinessInput:
     requirements_current_version: int | None = None
     plan_approved_version: int | None = None
     plan_current_version: int | None = None
+    #: Problems found when re-checking the persisted run state (e.g. config hash mismatch).
+    integrity_errors: list[str] = field(default_factory=list)
+    #: Assignment ids merged into the integrated commit.
+    integrated_assignments: list[str] = field(default_factory=list)
+    #: Number of test cases in the QA test plan.
+    planned_test_cases: int = 0
 
 
 @dataclass
@@ -398,10 +424,11 @@ def _baseline_tolerates(check: CheckResult, baseline: list[CheckResult], cmd_all
     base = next((b for b in baseline if b.check_id == check.check_id), None)
     if base is None or base.status != CheckStatus.FAILED:
         return False
-    if check.failed_tests and base.failed_tests:
-        return set(check.failed_tests) <= set(base.failed_tests)
-    # Without structured results we can only rely on the approved policy.
-    return True
+    # Only structured (JUnit) results can show that the failures are the *same* pre-existing
+    # ones; with an exit code a new regression is indistinguishable from the old failure.
+    if check.tests_total is None or base.tests_total is None or not check.failed_tests or not base.failed_tests:
+        return False
+    return set(check.failed_tests) <= set(base.failed_tests)
 
 
 def evaluate_readiness(inp: ReadinessInput) -> ReadinessReport:
@@ -410,10 +437,30 @@ def evaluate_readiness(inp: ReadinessInput) -> ReadinessReport:
     notes: list[str] = []
     cfg = inp.config
     commit = inp.integrated_commit
+    if inp.integrity_errors:
+        return ReadinessReport(False, [f"run state tampered: {e}" for e in inp.integrity_errors], notes)
     if not commit:
         return ReadinessReport(False, ["no integrated commit"], notes)
 
+    by_aid = {a.assignment_id: a for a in inp.assignments}
+    for aid in inp.integrated_assignments:
+        a = by_aid.get(aid)
+        if a is None:
+            blockers.append(f"integrated assignment {aid} is unknown")
+        elif a.status == AssignmentStatus.SUPERSEDED:
+            blockers.append(f"integrated assignment {aid} belongs to a superseded plan")
+        elif (
+            a.kind == AssignmentKind.IMPLEMENTATION
+            and inp.plan_approved_version is not None
+            and a.plan_version != inp.plan_approved_version
+        ):
+            blockers.append(
+                f"integrated assignment {aid} belongs to plan v{a.plan_version}, not the approved v{inp.plan_approved_version}"
+            )
+
     for a in inp.assignments:
+        if a.status == AssignmentStatus.SUPERSEDED:
+            continue
         if a.status != AssignmentStatus.COMPLETED:
             blockers.append(f"assignment {a.assignment_id} is {a.status.value}")
         elif not a.result_commit and a.modified_files:
@@ -440,6 +487,33 @@ def evaluate_readiness(inp: ReadinessInput) -> ReadinessReport:
         blockers.append(f"required check '{cmd.id}' {res.status.value}")
     if not cfg.effective_verification_commands():
         notes.append("no verification commands are configured; automated verification is absent")
+
+    # Independent tests must actually be executed, not just planned or written.
+    if not cfg.tests.independent_test_command:
+        blockers.append("independent QA tests are never executed: tests.independent_test_command is not configured")
+    else:
+        ind = by_id.get("independent-tests")
+        if ind is not None and ind.tests_total is not None and inp.planned_test_cases:
+            ran = ind.tests_total - (ind.tests_skipped or 0)
+            if ran < inp.planned_test_cases:
+                notes.append(
+                    f"independent tests executed {ran} test(s) but the QA test plan has "
+                    f"{inp.planned_test_cases} case(s)"
+                )
+    wrote_security_tests = any(
+        a.kind == AssignmentKind.SECURITY_TESTS and a.status == AssignmentStatus.COMPLETED and a.modified_files
+        for a in inp.assignments
+    )
+    if wrote_security_tests and not cfg.tests.independent_security_test_command:
+        blockers.append(
+            "independent security tests were written but are never executed: "
+            "tests.independent_security_test_command is not configured"
+        )
+    elif inp.security_required and not cfg.tests.independent_security_test_command:
+        notes.append(
+            "security review required, but no independent security tests were written or executed "
+            "(tests.independent_security_test_command is not configured)"
+        )
 
     if inp.reviews_done.get(Role.QA_REVIEWER.value) != commit:
         blockers.append("independent QA review has not been completed for the final commit")

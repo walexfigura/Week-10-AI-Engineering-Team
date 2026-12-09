@@ -139,6 +139,8 @@ class Scheduler:
         for a in self._load().values():
             if self.only is not None and a.assignment_id not in self.only:
                 continue
+            if a.status == AssignmentStatus.SUPERSEDED:
+                continue  # retired by a later approved plan; never scheduled or integrated
             {
                 AssignmentStatus.COMPLETED: outcome.completed,
                 AssignmentStatus.FAILED: outcome.failed,

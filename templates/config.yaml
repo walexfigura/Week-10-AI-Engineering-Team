@@ -23,6 +23,9 @@ execution:
   approval_mode: interactive    # interactive | autonomous
   isolation: docker             # docker (fail-closed) | local_trusted (NOT isolated; explicit opt-in)
   isolated_environment_required: true   # must be false to use local_trusted
+  # local_trusted only: let agents run commands on the host. Such commands run as you and can
+  # rewrite the run state, approvals and verification evidence. Never enable for untrusted code.
+  allow_agent_commands_on_host: false
   docker:
     image: ai-team-sandbox:latest       # build: docker build -t ai-team-sandbox:latest -f templates/sandbox.Dockerfile .
     network: none               # network for tests and agent commands
@@ -61,9 +64,21 @@ permissions:
 tests:
   qa_test_paths: ["tests/ai_team_qa/**"]               # only the QA agent may write here
   security_test_paths: ["tests/ai_team_security/**"]   # only the Security Engineer may write here
-  test_config_paths: ["pytest.ini", "conftest.py", "**/conftest.py", "tox.ini", "setup.cfg", "jest.config.*",
-                      "vitest.config.*", "playwright.config.*", "karma.conf.*", ".mocharc*", "phpunit.xml*"]
-  independent_test_command: null   # e.g. "npx vitest run tests/ai_team_qa" — becomes required check 'independent-tests'
+  # Test runner configuration engineers may never modify, anywhere in the repository:
+  test_config_paths: ["**/pytest.ini", "**/conftest.py", "**/tox.ini", "**/setup.cfg", "**/noxfile.py",
+                      "**/.coveragerc", "**/jest.config.*", "**/jest.setup.*", "**/vitest.config.*",
+                      "**/vitest.setup.*", "**/vitest.workspace.*", "**/vite.config.*", "**/setupTests.*",
+                      "**/playwright.config.*", "**/karma.conf.*", "**/.mocharc*", "**/phpunit.xml*"]
+  # Files that can EMBED runner config ([tool.pytest*], scripts.test*, jest/vitest keys). Engineers may
+  # not change the embedded runner config; other changes need a human decision labelled as test config.
+  embedded_test_config_paths: ["**/pyproject.toml", "**/package.json"]
+  # REQUIRED: a run is never ready for review while this is null. Becomes required check 'independent-tests'.
+  independent_test_command: null   # e.g. "npx vitest run tests/ai_team_qa" or "python -m pytest -q tests/ai_team_qa"
+  # Runs the Security Engineer's tests (check 'independent-security-tests'). While null, security reviews
+  # still run but no security tests are written, and the PR says so.
+  independent_security_test_command: null
+  independent_test_result_format: auto   # auto (JUnit for pytest commands) | exit_code | junit
+  independent_test_junit_path: null      # required with result format "junit"
 
 verification:
   commands: []
@@ -75,7 +90,7 @@ verification:
   #   junit_path: reports/junit.xml
   #   timeout_seconds: 900
   #   network: false
-  #   allow_baseline_failures: false   # human-approved tolerance for pre-existing failures
+  #   allow_baseline_failures: false   # human-approved tolerance for the SAME pre-existing failures (needs junit)
   max_correction_rounds: 3
   max_retries_per_finding: 2
   human_approval_required: true   # publication requires an explicit human confirmation

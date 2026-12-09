@@ -6,7 +6,7 @@
 |---|---|
 | Orchestration, policies, state, scheduler, git, verification, publication | Implemented. Exercised by deterministic tests with real git, real processes, and a fake `gh` |
 | Claude provider | Implemented against `claude-agent-sdk==0.2.190`. **Wiring verified against the real Claude Code CLI 2.1.337 with a black-holed API (zero cost)**: options accepted; tools, MCP server and permission mode confirmed. **Not validated with live model calls.** Quality of agent output, structured-output reliability, cost and duration are therefore unmeasured |
-| Docker isolation | Implemented. Argument hardening is unit-tested. Escape-attempt tests exist (`pytest -m docker`) but were **skipped** in the recorded run because no Docker daemon was running |
+| Docker isolation | Implemented. Argument hardening is unit-tested; the Docker tests (`pytest -m docker`) ran against a live daemon with the image built from `templates/sandbox.Dockerfile` (see README for the recorded result) |
 | GitHub publication | Tested against a bare git remote and a fake `gh`. Not yet run against github.com |
 
 ## Functional limitations
@@ -37,6 +37,10 @@
   acceptance criteria to test cases, plus uncovered criteria, but cannot prove completeness.
 - **Spending is reported as `total_cost_usd` from the SDK.** The mock provider reports
   synthetic costs, which are labelled as mocked.
+- **Human waivers of findings are not implemented.** A blocking finding can only be resolved by
+  a correction round, or the run is stopped. (The unused "approved exception" status was removed.)
+- **`local_trusted` execution** runs repository code as your user; it can alter run state and
+  verification evidence. See security-model.md, known gap 4.
 - **Windows** is not supported.
 - **Prompt injection** is mitigated, not prevented. The guarantees come from enforcement
   (validation, approvals, sandbox), not from prompts.

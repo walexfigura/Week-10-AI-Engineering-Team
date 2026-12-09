@@ -46,7 +46,18 @@ ALWAYS_PROTECTED = [
     ".gitlab-ci.yml",
     ".husky/**",
     ".pre-commit-config.yaml",
+    ".ai-team-results/**",
 ]
+
+
+#: Verification checks generated from ``tests.*`` settings (field name -> check id).
+INDEPENDENT_CHECKS = {
+    "independent_test_command": "independent-tests",
+    "independent_security_test_command": "independent-security-tests",
+}
+
+#: Directory (relative to a workspace) where the application asks runners to write reports.
+RESULTS_DIR = ".ai-team-results"
 
 
 class ConfigError(Exception):
@@ -124,6 +135,15 @@ class ExecutionSection(_Section):
     command_timeout_seconds: int = Field(default=900, ge=10)
     #: Allow agents to call the mediated run_command tool.
     agent_commands_enabled: bool = True
+    #: Under ``isolation: local_trusted`` agent-requested commands would run on the host as
+    #: your user, where they can read and rewrite anything you can (including the run
+    #: state). They are therefore disabled unless this is explicitly set to true.
+    allow_agent_commands_on_host: bool = False
+
+    def agent_commands_allowed(self) -> bool:
+        if not self.agent_commands_enabled:
+            return False
+        return self.isolation == "docker" or self.allow_agent_commands_on_host
 
     @field_validator("env")
     @classmethod
@@ -192,24 +212,44 @@ class TestsSection(_Section):
     __test__ = False
     qa_test_paths: list[str] = Field(default_factory=lambda: ["tests/ai_team_qa/**"])
     security_test_paths: list[str] = Field(default_factory=lambda: ["tests/ai_team_security/**"])
-    #: Test runner configuration engineers may not modify.
+    #: Test runner configuration engineers may not modify (anywhere in the repository).
     test_config_paths: list[str] = Field(
         default_factory=lambda: [
-            "pytest.ini",
-            "conftest.py",
+            "**/pytest.ini",
             "**/conftest.py",
-            "tox.ini",
-            "setup.cfg",
-            "jest.config.*",
-            "vitest.config.*",
-            "playwright.config.*",
-            "karma.conf.*",
-            ".mocharc*",
-            "phpunit.xml*",
+            "**/tox.ini",
+            "**/setup.cfg",
+            "**/noxfile.py",
+            "**/.coveragerc",
+            "**/jest.config.*",
+            "**/jest.setup.*",
+            "**/vitest.config.*",
+            "**/vitest.setup.*",
+            "**/vitest.workspace.*",
+            "**/vite.config.*",
+            "**/setupTests.*",
+            "**/playwright.config.*",
+            "**/karma.conf.*",
+            "**/.mocharc*",
+            "**/phpunit.xml*",
         ]
     )
-    #: Command used to run the independent QA/security tests (also a verification command).
+    #: Files that may *embed* test runner configuration next to other content
+    #: (pyproject.toml [tool.pytest*]/[tool.coverage*], package.json scripts.test*/jest/vitest).
+    #: Engineers may not change the embedded runner configuration; any other change to these
+    #: files needs a human decision that is labelled as touching test configuration.
+    embedded_test_config_paths: list[str] = Field(default_factory=lambda: ["**/pyproject.toml", "**/package.json"])
+    #: Command that runs the independent QA tests (verification check ``independent-tests``).
+    #: Required: readiness is refused while it is not configured.
     independent_test_command: str | None = None
+    #: Command that runs the independent security tests (check ``independent-security-tests``).
+    #: Required when a security review writes security tests.
+    independent_security_test_command: str | None = None
+    #: How independent test results are read. "auto" uses a JUnit report for pytest commands
+    #: (so code under test cannot fake success by exiting 0) and the exit code otherwise.
+    independent_test_result_format: Literal["auto", "exit_code", "junit"] = "auto"
+    #: JUnit report written by the independent test commands when result format is "junit".
+    independent_test_junit_path: str | None = None
 
 
 class VerificationCommand(_Section):
@@ -343,28 +383,46 @@ class TeamConfig(_Section):
                     raise ValueError(f"{name}: '{pattern}' must be a repository-relative pattern")
                 if name.startswith("scopes.") and pattern in independent:
                     raise ValueError(f"{name} pattern '{pattern}' equals an independent test path")
-        if self.tests.independent_test_command is not None:
-            ids = {c.id for c in self.verification.commands}
-            if "independent-tests" in ids:
-                raise ValueError(
-                    "tests.independent_test_command conflicts with a verification command named 'independent-tests'"
-                )
+        ids = {c.id for c in self.verification.commands}
+        for field_name, check_id in INDEPENDENT_CHECKS.items():
+            if getattr(self.tests, field_name) is not None and check_id in ids:
+                raise ValueError(f"tests.{field_name} conflicts with a verification command named '{check_id}'")
+        if self.tests.independent_test_result_format == "junit" and not self.tests.independent_test_junit_path:
+            raise ValueError("tests.independent_test_result_format 'junit' requires tests.independent_test_junit_path")
         return self
 
     # ------------------------------------------------------------------ helpers
 
     def effective_verification_commands(self) -> list[VerificationCommand]:
         cmds = list(self.verification.commands)
-        if self.tests.independent_test_command:
-            cmds.append(
-                VerificationCommand(
-                    id="independent-tests",
-                    kind="acceptance",
-                    command=self.tests.independent_test_command,
-                    required=True,
-                )
-            )
+        for field_name, check_id in INDEPENDENT_CHECKS.items():
+            command = getattr(self.tests, field_name)
+            if command:
+                cmds.append(self._independent_check(check_id, command))
         return cmds
+
+    def _independent_check(self, check_id: str, command: str) -> VerificationCommand:
+        fmt = self.tests.independent_test_result_format
+        if fmt == "junit":
+            return VerificationCommand(
+                id=check_id,
+                kind="acceptance",
+                command=command,
+                result_format="junit",
+                junit_path=self.tests.independent_test_junit_path,
+            )
+        if fmt == "auto" and re.search(r"\bpytest\b", command):
+            # pytest reads PYTEST_ADDOPTS; $PWD is the workspace root in every environment.
+            report = f"{RESULTS_DIR}/{check_id}.xml"
+            wrapped = (
+                f'mkdir -p "$PWD/{RESULTS_DIR}" && '
+                f'export PYTEST_ADDOPTS="${{PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }}--junitxml=$PWD/{report}" && '
+                f"{{ {command}\n}}"
+            )
+            return VerificationCommand(
+                id=check_id, kind="acceptance", command=wrapped, result_format="junit", junit_path=report
+            )
+        return VerificationCommand(id=check_id, kind="acceptance", command=command)
 
     def model_for(self, role: str) -> str | None:
         return self.agents.role_models.get(role, self.agents.model)

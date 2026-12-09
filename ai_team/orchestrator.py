@@ -12,6 +12,7 @@ readiness, scope, approvals, check results, readiness for review) is made here.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -47,9 +48,11 @@ from ai_team.models import (
 from ai_team.policies import (
     ReadinessInput,
     ReadinessReport,
+    classify_change,
     evaluate_readiness,
     finding_is_blocking,
     matches_any,
+    normalize_repo_path,
     pattern_within,
     role_scope,
     security_review_reasons,
@@ -62,7 +65,7 @@ from ai_team.services.environments import (
     get_environment,
 )
 from ai_team.services.integration import IntegrationService, integration_branch
-from ai_team.services.permissions import validate_worktree_changes
+from ai_team.services.permissions import filesystem_violation, validate_worktree_changes
 from ai_team.services.pull_requests import render_pull_request
 from ai_team.services.verification import run_checks
 from ai_team.services.worktrees import GitError, GitRepo, git
@@ -169,12 +172,43 @@ def create_run(
 # --------------------------------------------------------------------------- readiness
 
 
-def compute_readiness(store: StateStore, run: RunRecord) -> ReadinessReport:
+def run_integrity_errors(run: RunRecord, expected_config_hash: str | None = None) -> list[str]:
+    """Re-check persisted run state that later decisions depend on."""
+    errors = []
+    actual = hashlib.sha256(run.config_json.encode()).hexdigest()
+    if actual != run.config_hash:
+        errors.append("the configuration snapshot no longer matches its recorded SHA-256")
+    if expected_config_hash is not None and run.config_hash != expected_config_hash:
+        errors.append("the recorded configuration hash changed while the run was in progress")
+    return errors
+
+
+def compute_readiness(store: StateStore, run: RunRecord, *, expected_config_hash: str | None = None) -> ReadinessReport:
+    integrity = run_integrity_errors(run, expected_config_hash)
+    if integrity:
+        return evaluate_readiness(
+            ReadinessInput(
+                config=TeamConfig(),
+                config_hash=run.config_hash,
+                integrated_commit=run.integrated_commit,
+                base_commit=run.base_commit,
+                assignments=[],
+                checks=[],
+                baseline_checks=[],
+                findings=[],
+                approvals=[],
+                required_approval_kinds=[],
+                security_required=run.security_required,
+                reviews_done=run.reviews_done,
+                integrity_errors=integrity,
+            )
+        )
     config = config_from_snapshot(run.config_json)
     assignments = store.list_assignments(run.run_id)
     scope: list[str] = []
     for a in assignments:
-        scope += a.allowed_paths
+        if a.status != AssignmentStatus.SUPERSEDED:
+            scope += a.allowed_paths
     integrated_files: list[str] = []
     if run.integrated_commit:
         integrated_files = GitRepo(run.repo_path).changed_files_between(run.base_commit, run.integrated_commit)
@@ -198,6 +232,8 @@ def compute_readiness(store: StateStore, run: RunRecord) -> ReadinessReport:
             requirements_current_version=run.requirements_version,
             plan_approved_version=run.plan_approved_version,
             plan_current_version=run.plan_version,
+            integrated_assignments=list(run.integrated_assignments),
+            planned_test_cases=len(store.list_test_cases(run.run_id)),
         )
     )
 
@@ -220,7 +256,11 @@ class Orchestrator:
         self.provider = provider
         self.run_id = run_id
         run = store.get_run(run_id)
+        integrity = run_integrity_errors(run)
+        if integrity:
+            raise RunError(f"run state tampered: {'; '.join(integrity)}; refusing to continue run {run_id}")
         self.config: TeamConfig = config_from_snapshot(run.config_json)
+        self.config_hash = run.config_hash
         self.repo = GitRepo(run.repo_path)
         self.runner = AgentRunner(store, provider, self.config, run_id)
         self.approver = approver
@@ -766,17 +806,43 @@ Security guidelines:
         run = self.run
         existing = {a.assignment_id: a for a in self.store.list_assignments(self.run_id)}
         planned = [PlannedAssignment.model_validate(a) for a in plan["assignments"]]
+        planned_ids = {p.assignment_id for p in planned}
+        # Work that is not part of the newly approved plan is retired: it is never integrated.
+        # Corrections and conflict resolutions were built on the previous integration (which may
+        # contain retired work), so they are retired as well; reviews re-raise anything still open.
+        superseded = []
+        for old in existing.values():
+            if old.status == AssignmentStatus.SUPERSEDED:
+                continue
+            retire = (
+                old.kind == AssignmentKind.IMPLEMENTATION and old.assignment_id not in planned_ids
+            ) or old.kind in (
+                AssignmentKind.CORRECTION,
+                AssignmentKind.CONFLICT_RESOLUTION,
+            )
+            if retire:
+                self.store.update_assignment(
+                    self.run_id,
+                    old.assignment_id,
+                    status=AssignmentStatus.SUPERSEDED,
+                    error=f"superseded by approved plan v{run.plan_version}",
+                )
+                superseded.append(old.assignment_id)
         affected = []
-        for p in planned:
+        kept: set[str] = set()
+        for p in _planned_in_dependency_order(planned):
             old = existing.get(p.assignment_id)
             unchanged = (
                 old is not None
                 and old.status == AssignmentStatus.COMPLETED
                 and (old.role.value, old.title, old.description, old.dependencies, old.allowed_paths)
                 == (p.role, p.title, p.description, p.dependencies, p.allowed_paths)
+                # its commit contains its dependencies' work, so they must be unchanged too
+                and all(d in kept for d in p.dependencies)
             )
             if unchanged:
                 self.store.update_assignment(self.run_id, p.assignment_id, plan_version=run.plan_version)
+                kept.add(p.assignment_id)
                 continue
             affected.append(p.assignment_id)
             self.store.put_assignment(
@@ -810,7 +876,21 @@ Security guidelines:
                     ],
                 )
             )
-        if run.security_required and "SEC-TESTS" not in existing and self.config.tests.security_test_paths:
+        tests = self.config.tests
+        wants_security_tests = run.security_required and "SEC-TESTS" not in existing and tests.security_test_paths
+        if wants_security_tests and not tests.independent_security_test_command:
+            # Tests nothing would execute are not evidence; say so instead of writing them.
+            self.event(
+                "coverage_gap",
+                "independent security tests are not written: tests.independent_security_test_command is not "
+                "configured, so nothing could execute them (the security review still runs)",
+            )
+        if (
+            run.security_required
+            and "SEC-TESTS" not in existing
+            and tests.security_test_paths
+            and tests.independent_security_test_command
+        ):
             self.store.put_assignment(
                 Assignment(
                     run_id=self.run_id,
@@ -823,11 +903,13 @@ Security guidelines:
                     allowed_paths=list(self.config.tests.security_test_paths),
                 )
             )
-        if existing and affected:
+        if existing and (affected or superseded):
             self.event(
                 "plan_revision",
-                f"plan v{run.plan_version} affects assignments: {', '.join(affected)}; "
-                "unchanged completed assignments are preserved; all verification will be re-run",
+                f"plan v{run.plan_version} affects assignments: {', '.join(affected) or 'none'}; "
+                f"superseded (never integrated): {', '.join(superseded) or 'none'}; "
+                "unchanged completed assignments are preserved; integration is rebuilt from the base commit "
+                "and all verification will be re-run",
             )
 
     async def _test_planning(self) -> bool:
@@ -924,6 +1006,81 @@ Map every acceptance criterion to at least one test case. For a bug fix, describ
 
         return run_command
 
+    def _next_worktree(self, a: Assignment, last_attempt: int) -> tuple[int, str, Path, str]:
+        """Choose the next unused ``<id>-a<n>`` worktree path and branch.
+
+        A path or branch that exists without a recorded attempt is an orphan from an interrupted
+        process: it is preserved for inspection and skipped.
+        """
+        n = last_attempt
+        while True:
+            n += 1
+            name = f"{a.assignment_id.lower()}-a{n}"
+            path = self.ws / name
+            branch = f"ai/{self.run_id}/{name}"
+            if path.exists() or self.repo.try_resolve(branch) is not None:
+                self.event("reconcile", f"{a.assignment_id}: {name} already exists (orphaned); preserved and skipped")
+                continue
+            return n, name, path, branch
+
+    def _independent_test_changes(self, a: Assignment, files: list[str]) -> list[str]:
+        """Independent test files a correction changes after the tests were written."""
+        if a.kind != AssignmentKind.CORRECTION:
+            return []
+        tests = self.config.tests
+        written = {
+            x.kind
+            for x in self.store.list_assignments(self.run_id)
+            if x.kind in (AssignmentKind.QA_TESTS, AssignmentKind.SECURITY_TESTS)
+            and x.status == AssignmentStatus.COMPLETED
+        }
+        paths: list[str] = []
+        if AssignmentKind.QA_TESTS in written:
+            paths += tests.qa_test_paths
+        if AssignmentKind.SECURITY_TESTS in written:
+            paths += tests.security_test_paths
+        return sorted(f for f in files if matches_any(f, paths))
+
+    def _request_test_change_approval(
+        self, a: Assignment, files: list[str], path: Path, report: WorkReport
+    ) -> Approval:
+        run = self.run
+        findings = [f for f in self.store.list_findings(self.run_id) if f.finding_id in a.finding_ids]
+        failing = [
+            f"{c.check_id}: {c.status.value} ({c.detail})"
+            for c in self.store.list_checks(self.run_id, run.integrated_commit, phase="verification")
+            if c.status != CheckStatus.PASSED
+        ]
+        tracked = set(git(path, "ls-files", "--", *files).split("\n"))
+        diff = git(path, "diff", "--no-color", "HEAD", "--", *files)
+        for f in files:
+            if f not in tracked and (path / f).is_file():
+                diff += f"\n--- new file {f}\n" + (path / f).read_text(errors="replace")[:5000]
+        diff = diff[:20_000]
+        return self.store.create_approval(
+            Approval(
+                approval_id=self.store.new_approval_id(self.run_id, "test_change"),
+                run_id=self.run_id,
+                kind=ApprovalKind.TEST_CHANGE,
+                subject_version=a.plan_version,
+                summary=(
+                    f"{a.assignment_id} ({a.role.value}) changes independent tests AFTER the implementation exists: "
+                    f"{', '.join(files)}. Approve only if the test itself was wrong, not to make the implementation pass."
+                    f"\nReason given: {a.description[:500]}\nFailing checks: {'; '.join(failing) or 'none'}"
+                ),
+                proposal={
+                    "assignment_id": a.assignment_id,
+                    "files": files,
+                    "worktree": str(path),
+                    "findings": [f.model_dump(include={"finding_id", "description", "evidence"}) for f in findings],
+                    "failing_checks": failing,
+                    "diff": diff,
+                    "agent_summary": report.summary[:1000],
+                },
+                requires_human=True,
+            )
+        )
+
     def _work_prompt(self, a: Assignment, violations: list[str]) -> str:
         run = self.run
         req = self.requirements(run.requirements_approved_version)
@@ -995,7 +1152,7 @@ Required outputs: {a.required_outputs or "(see description)"}
                 + "\n".join(f"- {v}" for v in violations)
                 + "\nStay within your allowed scope."
             )
-        if self.config.execution.agent_commands_enabled:
+        if self.config.execution.agent_commands_allowed():
             parts.append(
                 "Use the run_command tool to run tests inside the sandbox. Write tests for your change and run them."
             )
@@ -1004,11 +1161,13 @@ Required outputs: {a.required_outputs or "(see description)"}
     async def _execute_assignment(self, a: Assignment) -> None:
         cfg = self.config
         violations: list[str] = []
-        for attempt_no in range(a.attempts + 1, a.attempts + cfg.agents.max_attempts_per_assignment + 1):
+        attempt_no = a.attempts
+        for _ in range(cfg.agents.max_attempts_per_assignment):
             by_id = {x.assignment_id: x for x in self.store.list_assignments(self.run_id)}
-            name = f"{a.assignment_id.lower()}-a{attempt_no}"
-            path = self.ws / name
-            branch = f"ai/{self.run_id}/{name}"
+            attempt_no, name, path, branch = self._next_worktree(a, attempt_no)
+            # Persist the attempt number before creating anything, so a crash during
+            # `git worktree add` can never make a resumed run reuse the same path.
+            a = self.store.update_assignment(self.run_id, a.assignment_id, attempts=attempt_no)
             try:
                 start = self._start_commit(a, by_id, path, branch)
             except GitError as exc:
@@ -1045,10 +1204,13 @@ Required outputs: {a.required_outputs or "(see description)"}
                 continue
             report: WorkReport = result.output  # type: ignore[assignment]
             if a.kind == AssignmentKind.CONFLICT_RESOLUTION:
-                ok = self._finish_conflict_resolution(a, wt, report)
+                ok = self._finish_conflict_resolution(a, wt, report, expected_gitdir=gitdir)
                 if ok:
                     return
                 continue
+            # Plan-level pre-approval (dependencies/database) covers only the assignments of the
+            # approved plan; corrections and conflict resolutions need their own approval.
+            preapproved = frozenset(self.run.preapproved) if a.kind == AssignmentKind.IMPLEMENTATION else frozenset()
             check = validate_worktree_changes(
                 path,
                 start,
@@ -1056,7 +1218,7 @@ Required outputs: {a.required_outputs or "(see description)"}
                 a.allowed_paths,
                 cfg,
                 expected_gitdir=gitdir,
-                preapproved=frozenset(self.run.preapproved),
+                preapproved=preapproved,
             )
             if not check.ok:
                 violations = check.violation_messages()
@@ -1066,6 +1228,23 @@ Required outputs: {a.required_outputs or "(see description)"}
                 )
                 self.store.put_workspace(self.run_id, name, str(path), branch, start, "rejected")
                 continue
+            changed_tests = self._independent_test_changes(a, [c.path for c in check.accepted])
+            if changed_tests:
+                ap = self._request_test_change_approval(a, changed_tests, path, report)
+                self.store.update_assignment(
+                    self.run_id,
+                    a.assignment_id,
+                    status=AssignmentStatus.BLOCKED,
+                    approval_id=ap.approval_id,
+                    report=report.model_dump(),
+                    blockers=[f"awaiting human decision {ap.approval_id} on independent test changes"],
+                )
+                self.event(
+                    "test_change",
+                    f"{a.assignment_id} changes independent tests after implementation ({', '.join(changed_tests)}); "
+                    f"human decision {ap.approval_id} required",
+                )
+                return
             if check.needs_approval:
                 files = [c.path for c, _ in check.needs_approval]
                 ap = self.store.create_approval(
@@ -1075,8 +1254,16 @@ Required outputs: {a.required_outputs or "(see description)"}
                         kind=ApprovalKind.SENSITIVE_CHANGE,
                         subject_version=a.plan_version,
                         summary=f"{a.assignment_id} wants to change sensitive files: "
-                        + ", ".join(f"{c.path} ({d.reason})" for c, d in check.needs_approval),
-                        proposal={"assignment_id": a.assignment_id, "files": files, "worktree": str(path)},
+                        + ", ".join(
+                            f"{c.path} ({d.reason}{'; TEST RUNNER CONFIGURATION' if d.category == 'test_config' else ''})"
+                            for c, d in check.needs_approval
+                        ),
+                        proposal={
+                            "assignment_id": a.assignment_id,
+                            "files": files,
+                            "worktree": str(path),
+                            "categories": sorted({d.category for _, d in check.needs_approval}),
+                        },
                     )
                 )
                 self.store.update_assignment(
@@ -1168,7 +1355,9 @@ Required outputs: {a.required_outputs or "(see description)"}
         }.get(res.status, f"{res.status.value} – possible test environment problem")
         self.event("pre_implementation_tests", f"independent tests at {a.result_commit[:12]}: {kind}")
 
-    def _finish_conflict_resolution(self, a: Assignment, wt: GitRepo, report: WorkReport) -> bool:
+    def _finish_conflict_resolution(
+        self, a: Assignment, wt: GitRepo, report: WorkReport, *, expected_gitdir: str | None = None
+    ) -> bool:
         allowed = set(a.allowed_paths)
         unstaged = set(git(wt.path, "diff", "--name-only").split()) | set(
             git(wt.path, "ls-files", "--others", "--exclude-standard").split()
@@ -1180,11 +1369,29 @@ Required outputs: {a.required_outputs or "(see description)"}
             if (wt.path / p).is_file()
             and any(m in (wt.path / p).read_text(errors="replace") for m in ("<<<<<<< ", ">>>>>>> "))
         ]
-        if bad or markers:
+        # The same post-hoc checks as any other agent change: git metadata, symlinks, path policy.
+        problems: list[str] = []
+        if expected_gitdir is not None and wt.gitdir_pointer() != expected_gitdir:
+            problems.append("worktree .git file was modified or replaced")
+        root = wt.path.resolve()
+        for rel in sorted(allowed | unstaged):
+            norm = normalize_repo_path(rel)
+            if norm is None:
+                problems.append(f"{rel}: path escapes the repository")
+                continue
+            if (root / norm).exists() or (root / norm).is_symlink():
+                fs = filesystem_violation(root, norm)
+                if fs:
+                    problems.append(f"{norm}: {fs}")
+                    continue
+            d = classify_change(norm, a.role, a.allowed_paths, self.config)
+            if d.decision != "allowed":
+                problems.append(f"{norm}: {d.reason}")
+        if bad or markers or problems:
             self.event(
                 "unauthorized_changes",
                 f"{a.assignment_id}: conflict resolution rejected (outside scope: {bad}, "
-                f"unresolved markers: {markers})",
+                f"unresolved markers: {markers}, violations: {problems[:5]})",
             )
             wt.abort_merge()
             return False
@@ -1303,7 +1510,7 @@ Required outputs: {a.required_outputs or "(see description)"}
     # ------------------------------------------------------------------ integration
 
     def _integration_order(self) -> list[Assignment]:
-        assignments = self.store.list_assignments(self.run_id)
+        assignments = [a for a in self.store.list_assignments(self.run_id) if a.status != AssignmentStatus.SUPERSEDED]
         by_id = {a.assignment_id: a for a in assignments}
         planned = [
             a for a in assignments if a.kind not in (AssignmentKind.CORRECTION, AssignmentKind.CONFLICT_RESOLUTION)
@@ -1526,8 +1733,16 @@ Only report confirmed findings with concrete evidence; label uncertain issues as
                 self.store.put_finding(f)
         for d in report.findings:
             fid = self.store.next_finding_id(self.run_id)
+            data = d.model_dump()
+            if not data["evidence"].strip():
+                # Findings require supporting evidence; a bare claim is recorded but cannot block.
+                data |= {"blocking": False, "confidence": "suspected"}
+                data["description"] = "[no evidence provided] " + data["description"]
+                self.event(
+                    "finding_downgraded", f"{fid}: reported without evidence; recorded as suspected/non-blocking"
+                )
             self.store.put_finding(
-                Finding(run_id=self.run_id, finding_id=fid, reviewer=reviewer, reviewed_commit=commit, **d.model_dump())
+                Finding(run_id=self.run_id, finding_id=fid, reviewer=reviewer, reviewed_commit=commit, **data)
             )
         self.store.write_artifact(
             self.run_id, "review_findings.json", [f.model_dump() for f in self.store.list_findings(self.run_id)]
@@ -1553,7 +1768,7 @@ Only report confirmed findings with concrete evidence; label uncertain issues as
             return self.escalate("an independent review could not be completed")
         findings = self.store.list_findings(self.run_id)
         blocking = [f for f in findings if finding_is_blocking(f, self.config)]
-        readiness = compute_readiness(self.store, self.run)
+        readiness = compute_readiness(self.store, self.run, expected_config_hash=self.config_hash)
         failed_checks = [b for b in readiness.blockers if b.startswith("required check")]
         if blocking or failed_checks:
             self.status(
@@ -1607,7 +1822,7 @@ Diff stat:
         ]
         if exhausted:
             return self.escalate(f"retry limit reached for findings {exhausted}")
-        readiness = compute_readiness(self.store, run)
+        readiness = compute_readiness(self.store, run, expected_config_hash=self.config_hash)
         failed_checks = [
             c
             for c in self.store.list_checks(self.run_id, run.integrated_commit, phase="verification")
@@ -1794,6 +2009,12 @@ Assignments and scopes: {json.dumps([{"id": a.assignment_id, "role": a.role.valu
             conflict_rounds=0,
         )
         return True
+
+
+def _planned_in_dependency_order(planned: list[PlannedAssignment]) -> list[PlannedAssignment]:
+    by_id = {p.assignment_id: p for p in planned}
+    order, cyclic = topological_order({p.assignment_id: [d for d in p.dependencies if d in by_id] for p in planned})
+    return [by_id[i] for i in order + [c for c in cyclic if c not in order]]
 
 
 def _scheduler(orch: Orchestrator, deadline):

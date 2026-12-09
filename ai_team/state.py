@@ -6,7 +6,8 @@ Layout (default ``~/.ai-team``, override with ``AI_TEAM_STATE_DIR`` or ``--state
     runs/<run-id>/            requirements.json, technical_plan.json, test_plan.json,
                               review_findings.json, verification_results/, session_logs/,
                               pull_request.md, config_snapshot.json, context/
-    workspaces/<run-id>/      git worktrees
+    workspaces/<run-id>/      git worktrees (override with AI_TEAM_WORKSPACES_DIR to keep them
+                              outside the state directory)
     agent-home/               isolated HOME for the agent CLI process
 
 Records are stored as validated Pydantic JSON in a ``data`` column, with the columns
@@ -94,13 +95,21 @@ def new_run_id() -> str:
 
 
 class StateStore:
-    def __init__(self, state_dir: Path | None = None):
+    def __init__(self, state_dir: Path | None = None, workspaces_dir: Path | None = None):
         self.root = (state_dir or default_state_dir()).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
         for sub in ("runs", "workspaces", "onboarding"):
             (self.root / sub).mkdir(exist_ok=True)
         self.db_path = self.root / "state.db"
+        override = workspaces_dir or os.environ.get("AI_TEAM_WORKSPACES_DIR")
+        #: Where git worktrees are created. Keeping them outside the state directory means code
+        #: running in a worktree cannot find the database by walking up from its working
+        #: directory. Defence in depth only: under local_trusted a host process can still reach
+        #: any file your user can (see docs/security-model.md).
+        self.workspaces_root = Path(override).expanduser().resolve() if override else self.root / "workspaces"
+        self.workspaces_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.workspaces_root, 0o700)
         self._conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=30)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -147,7 +156,7 @@ class StateStore:
         return d
 
     def workspace_dir(self, run_id: str) -> Path:
-        d = self.root / "workspaces" / run_id
+        d = self.workspaces_root / run_id
         d.mkdir(parents=True, exist_ok=True)
         return d
 

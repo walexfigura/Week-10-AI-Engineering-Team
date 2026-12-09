@@ -133,10 +133,25 @@ class DockerEnvironment:
         env = {"HOME": "/tmp/home", "CI": "true", "AI_TEAM_SANDBOX": "1", **self.config.execution.env}
         for k, v in env.items():
             argv += ["-e", f"{k}={v}"]
-        argv += ["--entrypoint", "/bin/sh", d.image, "-c", command]
-        if any("docker.sock" in a for a in argv):
+        mounts = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-v", "--volume", "--mount")]
+        if any("docker.sock" in m for m in mounts):
             raise IsolationUnavailableError("refusing to mount a Docker socket into a sandbox")
+        argv += ["--entrypoint", "/bin/sh", d.image, "-c", command]
         return argv
+
+    def ensure_image(self) -> None:
+        """Fail closed with a clear message when the sandbox image does not exist locally."""
+        proc = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", self.docker.image],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise IsolationUnavailableError(
+                f"sandbox image '{self.docker.image}' is not available locally "
+                "(build it from templates/sandbox.Dockerfile or set execution.docker.image)"
+            )
 
     async def run(
         self, command: str, workdir: Path, *, output_path: Path, timeout: int, network: bool = False
@@ -166,11 +181,16 @@ class DockerEnvironment:
         text = out.decode(errors="replace")
         if timed_out:
             text += f"\n[ai-team] command timed out after {timeout}s\n"
+        # `docker run` itself exits 125 when the container cannot be created or started
+        # (missing image, daemon or option error): an infrastructure failure, not a test result.
+        status = "timeout" if timed_out else ("error" if proc.returncode == 125 else "completed")
+        if status == "error":
+            text += "\n[ai-team] the sandbox container could not be started (docker exit 125)\n"
         tail = _write_output(output_path, f"$ {command}\n[docker image {self.docker.image}]\n{text}")
         return CommandResult(
             command,
             None if timed_out else proc.returncode,
-            "timeout" if timed_out else "completed",
+            status,
             started,
             utcnow(),
             round(time.monotonic() - t0, 3),
@@ -266,6 +286,9 @@ def get_environment(config: TeamConfig, *, check: bool = True) -> ExecutionEnvir
                     f"execution.isolation is 'docker' but Docker is unavailable ({detail}). "
                     "Start Docker, or explicitly opt in to 'local_trusted' isolation for a trusted repository."
                 )
+            env = DockerEnvironment(config)
+            env.ensure_image()
+            return env
         return DockerEnvironment(config)
     if ex.isolated_environment_required:  # defensive; the config validator also rejects this
         raise IsolationUnavailableError("local_trusted cannot satisfy isolated_environment_required")
