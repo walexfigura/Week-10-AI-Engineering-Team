@@ -1,0 +1,103 @@
+# .ai-team/config.yaml — annotated template. Every value shown is the default unless noted.
+# The application ENFORCES this file; it is never just pasted into a prompt.
+# Unknown keys are rejected. Validate with:  ai-team config-check --repo <path>
+version: 1
+
+repository:
+  default_branch: main          # integration branches are created from this; it is never modified
+  base_ref: null                # optional explicit base ref (defaults to default_branch)
+
+agents:
+  provider: claude              # claude | mock
+  max_concurrent_agents: 3      # scheduler concurrency limit (1-16)
+  model: null                   # null = Claude Code default model
+  role_models: {}               # e.g. {architect: claude-opus-5-5, frontend_engineer: claude-sonnet-5-5}
+  max_turns_per_invocation: 60
+  max_budget_usd_per_invocation: 3.0   # passed to the SDK as max_budget_usd (checked between turns)
+  invocation_timeout_seconds: 1800
+  max_attempts_per_assignment: 2
+  passthrough_env: []           # extra env var NAMES allowed into the agent CLI process (e.g. AWS_REGION)
+  isolated_home: true           # agent CLI gets its own HOME under the state directory
+
+execution:
+  approval_mode: interactive    # interactive | autonomous
+  isolation: docker             # docker (fail-closed) | local_trusted (NOT isolated; explicit opt-in)
+  isolated_environment_required: true   # must be false to use local_trusted
+  docker:
+    image: ai-team-sandbox:latest       # build: docker build -t ai-team-sandbox:latest -f templates/sandbox.Dockerfile .
+    network: none               # network for tests and agent commands
+    setup_network: bridge       # network for setup_commands (dependency installation)
+    memory: 4g
+    cpus: '2'
+    pids_limit: 1024
+    read_only_root: true
+    tmpfs_size: 1g
+    runtime: null               # e.g. runsc (gVisor)
+  setup_commands: []            # e.g. ["npm ci"]; run before verification with setup_network
+  env: {}                       # NON-secret env for commands (ports, test DB URLs). Secret-looking names are rejected.
+  services: []                  # informational: services tests need (documented in test_environment.md)
+  application_ports: []
+  command_timeout_seconds: 900
+  agent_commands_enabled: true  # expose the mediated run_command tool to engineers/QA/security
+
+scopes:                         # where engineers may write (assignment scopes must fall inside these)
+  frontend: []                  # e.g. ["frontend/**"]
+  backend: []                   # e.g. ["backend/**", "db/migrations/**"]
+  shared: []                    # e.g. ["packages/shared/**"]
+
+permissions:
+  production_access: false      # cannot be enabled
+  automatic_merge: false        # cannot be enabled
+  automatic_deploy: false       # cannot be enabled
+  new_dependencies: approval_required   # allowed | approval_required | forbidden
+  database_changes: approval_required   # allowed | approval_required | forbidden
+  dependency_manifests: ["**/package.json", "**/package-lock.json", "**/pnpm-lock.yaml", "**/yarn.lock",
+                         "**/pyproject.toml", "**/requirements*.txt", "**/poetry.lock", "**/uv.lock",
+                         "**/go.mod", "**/go.sum", "**/Cargo.toml", "**/Cargo.lock", "**/Gemfile",
+                         "**/Gemfile.lock", "**/pom.xml", "**/build.gradle*"]
+  migration_paths: ["**/migrations/**", "**/migrate/**", "**/*.sql", "**/schema.prisma"]
+  protected_paths: [".env", ".env.*", "**/.env", "**/.env.*"]   # added to the built-in protected list
+
+tests:
+  qa_test_paths: ["tests/ai_team_qa/**"]               # only the QA agent may write here
+  security_test_paths: ["tests/ai_team_security/**"]   # only the Security Engineer may write here
+  test_config_paths: ["pytest.ini", "conftest.py", "**/conftest.py", "tox.ini", "setup.cfg", "jest.config.*",
+                      "vitest.config.*", "playwright.config.*", "karma.conf.*", ".mocharc*", "phpunit.xml*"]
+  independent_test_command: null   # e.g. "npx vitest run tests/ai_team_qa" — becomes required check 'independent-tests'
+
+verification:
+  commands: []
+  # - id: unit                    # lowercase id
+  #   kind: unit                  # build|typecheck|lint|unit|acceptance|regression|sast|sca|secrets|other
+  #   command: npm test -- --reporter=junit --outputFile=reports/junit.xml
+  #   required: true
+  #   result_format: junit        # exit_code | junit (counts executed/skipped tests)
+  #   junit_path: reports/junit.xml
+  #   timeout_seconds: 900
+  #   network: false
+  #   allow_baseline_failures: false   # human-approved tolerance for pre-existing failures
+  max_correction_rounds: 3
+  max_retries_per_finding: 2
+  human_approval_required: true   # publication requires an explicit human confirmation
+  blocking_severities: [critical, high]
+  block_on_suspected: false
+
+security:
+  always_review: false
+  triggers:
+    keywords: [auth, login, password, permission, role, token, session, payment, billing, credit card, export,
+               personal data, pii, customer data, encryption, secret, sso, oauth, tenant, organization]
+    paths: ["**/auth/**", "**/*auth*", "**/permission*", "**/payment*/**", "**/billing/**", "**/export*", "**/security/**"]
+    labels: [security, auth, payments, privacy]
+
+limits:
+  run_deadline_minutes: 240
+  max_total_cost_usd: 40.0      # conservative: each invocation reserves its full per-invocation budget
+  max_agent_invocations: 60
+
+github:
+  publish_pull_requests: false  # publication disabled by default
+  remote: origin
+  repository: null              # owner/name; detected via `gh repo view` when null
+  draft: true
+  labels: []

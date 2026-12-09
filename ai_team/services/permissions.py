@@ -1,0 +1,170 @@
+"""Permission enforcement.
+
+Two layers:
+
+1. **Tool-time guard** (`make_tool_guard`) – a PreToolUse hook for the Claude provider that
+   denies file reads outside the agent's worktree and edits outside the assignment scope.
+   This is fast feedback for the agent, *not* the security boundary.
+2. **Change validation** (`validate_worktree_changes`) – after the agent finishes, the
+   trusted application computes the real change set with git and rejects anything not
+   permitted, regardless of how it was produced (tool, mediated command, container).
+   Only accepted paths are committed, by the application.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ai_team.configuration import TeamConfig
+from ai_team.models import Role
+from ai_team.policies import PathDecision, classify_change, normalize_repo_path
+from ai_team.services.worktrees import ChangedPath, GitRepo
+
+
+@dataclass
+class ChangeValidation:
+    accepted: list[ChangedPath] = field(default_factory=list)
+    needs_approval: list[tuple[ChangedPath, PathDecision]] = field(default_factory=list)
+    violations: list[tuple[ChangedPath | None, str]] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.violations
+
+    def violation_messages(self) -> list[str]:
+        return [f"{c.path if c else '<worktree>'}: {msg}" for c, msg in self.violations]
+
+
+def _within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _filesystem_violation(root: Path, rel: str) -> str | None:
+    """Detect symlink escapes for a changed path inside ``root``."""
+    full = root / rel
+    # Parent directories must not resolve outside the worktree.
+    if not _within(full.parent.resolve(), root):
+        return "parent directory resolves outside the worktree (symlink escape)"
+    if full.is_symlink():
+        target = os.readlink(full)
+        resolved = (full.parent / target).resolve()
+        if not _within(resolved, root):
+            return f"symlink points outside the worktree ({target})"
+        if _within(resolved, root / ".git") or resolved.name == ".git":
+            return "symlink points into git metadata"
+    return None
+
+
+def validate_worktree_changes(
+    worktree: Path,
+    base_commit: str,
+    role: Role,
+    allowed_paths: list[str],
+    config: TeamConfig,
+    *,
+    expected_gitdir: str | None = None,
+    preapproved: frozenset[str] = frozenset(),
+) -> ChangeValidation:
+    root = Path(worktree).resolve()
+    repo = GitRepo(root)
+    result = ChangeValidation()
+
+    pointer = repo.gitdir_pointer()
+    if expected_gitdir is not None and pointer != expected_gitdir:
+        result.violations.append((None, "worktree .git file was modified or replaced"))
+        return result
+    head = repo.head()
+    if head != base_commit:
+        result.violations.append((None, f"worktree HEAD moved from {base_commit[:12]} to {head[:12]}"))
+        return result
+
+    for ch in repo.working_changes(base_commit):
+        norm = normalize_repo_path(ch.path)
+        if norm is None:
+            result.violations.append((ch, "path escapes the repository"))
+            continue
+        if ch.status != "D":
+            fs = _filesystem_violation(root, norm)
+            if fs:
+                result.violations.append((ch, fs))
+                continue
+        decision = classify_change(norm, role, allowed_paths, config, preapproved=preapproved)
+        if decision.decision == "allowed":
+            result.accepted.append(ch)
+        elif decision.decision == "needs_approval":
+            result.needs_approval.append((ch, decision))
+        else:
+            result.violations.append((ch, decision.reason))
+    return result
+
+
+# --------------------------------------------------------------------------- tool-time guard
+
+READ_TOOLS = {"Read", "Glob", "Grep", "LS", "NotebookRead"}
+WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+
+def _tool_path(tool_name: str, tool_input: dict[str, Any]) -> str | None:
+    for key in ("file_path", "path", "notebook_path"):
+        v = tool_input.get(key)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+@dataclass
+class ToolGuard:
+    """Decide tool calls for one agent invocation; records denials for the attempt record."""
+
+    root: Path
+    role: Role
+    allowed_paths: list[str]
+    config: TeamConfig
+    writable: bool
+    allowed_tools: set[str]
+    denials: list[str] = field(default_factory=list)
+
+    def decide(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
+        """Return None to allow, or a denial reason."""
+        if tool_name not in self.allowed_tools:
+            return f"tool {tool_name} is not available to {self.role.value}"
+        if tool_name in READ_TOOLS or tool_name in WRITE_TOOLS:
+            raw = _tool_path(tool_name, tool_input)
+            if raw is None:
+                if tool_name in WRITE_TOOLS:
+                    return "write tool without a path"
+                return None  # Glob/Grep default to cwd (the worktree)
+            p = Path(raw)
+            full = (p if p.is_absolute() else self.root / p).resolve()
+            if not _within(full, self.root):
+                return f"path {raw} is outside your workspace"
+            rel = full.relative_to(self.root).as_posix()
+            if rel == ".git" or rel.startswith(".git/"):
+                return "git metadata is not accessible"
+            if tool_name in WRITE_TOOLS:
+                if not self.writable:
+                    return f"{self.role.value} may not modify files"
+                d = classify_change(rel, self.role, self.allowed_paths, self.config)
+                if d.decision == "denied":
+                    return f"{rel}: {d.reason}"
+        return None
+
+    async def pre_tool_use_hook(self, input_data: dict[str, Any], tool_use_id: str | None, context: Any) -> dict:
+        reason = self.decide(input_data.get("tool_name", ""), input_data.get("tool_input") or {})
+        if reason is None:
+            return {}
+        self.denials.append(f"{input_data.get('tool_name')}: {reason}")
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }

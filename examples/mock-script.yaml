@@ -1,0 +1,19 @@
+# Scripted MockAgentProvider responses: ai-team run ... --provider mock --mock-script examples/mock-script.yaml
+# Keys: "<role>:<purpose>[:<assignment_id>]" or "<purpose>"; responses are consumed in order and
+# unscripted calls fall back to built-in defaults. Output is MOCKED – not evidence of agent quality.
+"qa_reviewer:review":
+  - output:
+      summary: Found duplicated filtering logic
+      findings:
+        - severity: high
+          category: maintainability
+          file: backend/app.py
+          description: Filtering duplicates an existing query helper
+          evidence: backend/app.py lines 10-30
+          recommended_action: Reuse the existing helper
+          blocking: true
+          confidence: confirmed
+"backend_engineer:work:ENG-01":
+  - output: {summary: "Tries to edit an independent QA test (will be rejected)", completed: true}
+    files:
+      tests/ai_team_qa/test_filter.py: "def test_weakened(): pass\n"

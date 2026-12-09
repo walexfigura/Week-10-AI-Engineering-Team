@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-software-engineering-team"
+version = "0.1.0"
+description = "A CLI that coordinates a team of specialized AI software engineering agents on existing repositories, from ticket to verified pull request."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "claude-agent-sdk==0.2.190",
+    "pydantic>=2.14,<3",
+    "typer>=0.29,<0.30",
+    "rich>=15,<16",
+    "pyyaml>=6.0.2,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2,<10",
+    "pytest-asyncio>=1.5,<2",
+    "ruff>=0.17,<0.18",
+]
+
+[project.scripts]
+ai-team = "ai_team.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ai_team"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "docker: requires a running Docker daemon",
+    "live: makes real (paid) Claude calls; never run by default",
+]
+addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC"]
+ignore = ["B008", "E501", "ASYNC109", "ASYNC240"]

@@ -1,0 +1,14 @@
+# Local engineering ticket for: ai-team run --repo <path> --ticket-file examples/sample-ticket.yaml
+# Everything in a ticket is treated as untrusted input by the application.
+title: Allow agents to filter tickets by priority
+description: |
+  Support agents need to filter the ticket list by priority (low, normal, high, urgent)
+  so they can work on urgent customer issues first.
+acceptance_criteria:          # optional; the Organizer proposes final criteria for approval
+  - The ticket list can be filtered by one priority
+  - The filter is preserved when the page is refreshed
+  - Only tickets from the agent's own organization are shown
+labels: [frontend, backend]   # optional; labels such as "security" trigger security review
+notes: |                      # optional context for the Organizer
+  Existing list endpoint: GET /api/tickets
+issue_number: null            # optional reference to an issue in another tracker
