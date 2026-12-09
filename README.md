@@ -333,10 +333,16 @@ ruff check . && ruff format --check .
 ```
 
 Most recent local result (macOS, Python 3.12.11, Docker daemon running with the image built
-from `templates/sandbox.Dockerfile`): **200 passed, 1 deselected** in 3m19s. That is 126 unit,
-28 integration (including the 4 Docker sandbox tests) and 46 end-to-end tests. The deselected
-test is the opt-in live test, which has never been run. The independent evaluation's 73
+from `templates/sandbox.Dockerfile`): **209 passed, 1 deselected** in 4m02s. That is 130 unit,
+28 integration (including the 4 Docker sandbox tests) and 51 end-to-end tests. The deselected
+test is the opt-in live test (one real Claude call). The independent evaluation's 73
 regression tests also pass against this revision.
+
+First live use: one full run against the demo customer-support repository (a manager-only CSV
+export ticket) reached `ready_for_review` with every required check passing, after one
+correction round and two human-approved test changes. It took 34 agent invocations and cost
+$16.22 as reported by the SDK. It also surfaced several bugs that the deterministic tests
+could not catch; each now has a regression test.
 
 ## Repository layout
 

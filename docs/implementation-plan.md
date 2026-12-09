@@ -100,7 +100,7 @@ and the official documentation pages listed in the brief.
 | 3 | Done | `tests/unit/test_policies.py` |
 | 4 | Done | `tests/integration/test_worktrees_permissions.py` |
 | 5 | Done; Docker tests executed after the evaluation (initially skipped: no daemon) | `tests/unit/test_environments.py`, `tests/integration/test_docker_isolation.py` |
-| 6 | Done; Claude provider wiring verified against the real CLI with a black-holed API; **no live model calls** | `tests/unit/test_claude_provider.py`, `tests/integration/test_claude_cli_wiring.py` |
+| 6 | Done; wiring verified against the real CLI with a black-holed API, then one complete live run on the demo repository | `tests/unit/test_claude_provider.py`, `tests/integration/test_claude_cli_wiring.py` |
 | 7 | Done | `tests/unit/test_scheduler.py` |
 | 8–9 | Done | `tests/end_to_end/test_workflow.py` (24 scenarios) |
 | 10 | Done | `tests/integration/test_onboarding.py` |
@@ -109,5 +109,5 @@ and the official documentation pages listed in the brief.
 
 First run: 133 passed, 4 skipped (Docker), 1 deselected (live).
 
-After the independent evaluation's corrections (EVAL-001 … EVAL-019): 200 passed, 1 deselected
+After the independent evaluation's corrections (EVAL-001 … EVAL-019) and the fixes from the first live run: 209 passed, 1 deselected
 (live), with the Docker tests executed against a running daemon. The evaluator's 73 regression tests pass.
