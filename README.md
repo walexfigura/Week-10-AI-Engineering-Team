@@ -82,8 +82,9 @@ More detail: [docs/architecture.md](docs/architecture.md), [docs/execution-lifec
 
 ## Installation
 
-**Supported:** macOS and Linux. Windows is not supported: the run lock uses `fcntl` and the
-command environment uses POSIX process groups.
+**Supported:** macOS, Linux, and Windows through WSL2 (see below). Native Windows (PowerShell or
+cmd) is not supported, because the run lock uses `fcntl`, the agent launcher is a POSIX shell
+script, and private state files rely on POSIX permissions.
 
 **Prerequisites:**
 
@@ -98,6 +99,29 @@ python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"          # or: uv pip install -e ".[dev]"
 ai-team doctor
 ```
+
+### Windows (WSL2)
+
+Run `ai-team` inside WSL2, which is a full Linux environment:
+
+1. Install WSL2 with Ubuntu (`wsl --install` in an administrator PowerShell, then restart).
+2. Install Docker Desktop and enable **Settings → Resources → WSL integration** for your Ubuntu
+   distribution, so `docker` works inside WSL.
+3. In the Ubuntu shell, install the prerequisites and `ai-team`:
+
+   ```bash
+   sudo apt update && sudo apt install -y git python3.12 python3.12-venv
+   # GitHub CLI: https://github.com/cli/cli/blob/trunk/docs/install_linux.md
+   git clone <this repo> ~/code/ai-software-engineering-team && cd ~/code/ai-software-engineering-team
+   python3.12 -m venv .venv && source .venv/bin/activate
+   pip install -e ".[dev]"
+   ai-team doctor
+   ```
+
+Keep both `ai-team` and the repositories it works on inside the Linux filesystem (for example
+`~/code/...`), not under `/mnt/c/...`. Git worktrees and Docker bind mounts are much slower on
+the Windows drive, and file permissions there do not behave like Linux permissions. Set
+`ANTHROPIC_API_KEY` in the WSL shell (for example in `~/.bashrc`), not in Windows.
 
 The pinned dependencies are `claude-agent-sdk==0.2.190`, which bundles Claude Code CLI 2.1.337,
 and pydantic 2.14, typer 0.29, rich 15, and PyYAML 6 within compatible ranges.

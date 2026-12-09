@@ -41,6 +41,6 @@
   a correction round, or the run is stopped. (The unused "approved exception" status was removed.)
 - **`local_trusted` execution** runs repository code as your user; it can alter run state and
   verification evidence. See security-model.md, known gap 4.
-- **Windows** is not supported.
+- **Native Windows** is not supported; use WSL2 (see the README's installation section).
 - **Prompt injection** is mitigated, not prevented. The guarantees come from enforcement
   (validation, approvals, sandbox), not from prompts.
