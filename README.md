@@ -13,11 +13,9 @@ working application, not a demo of six chained prompts. Every decision that matt
 deterministic Python: approvals, scopes, dependency readiness, check results, readiness for
 review, and publication. AI agents only make contextual recommendations.
 
-> **Status:** v0.1.0. The orchestration, mock provider and all safety mechanisms are
-> implemented and covered by 138 automated tests (see [Running tests](#running-tests)). The
-> Claude provider is implemented against `claude-agent-sdk==0.2.190`. It was wired against the
-> real Claude Code CLI with a black-holed API endpoint, at zero cost. **It has not yet been
-> validated with live, paid model calls.** See [docs/limitations.md](docs/limitations.md).
+> **Status:** v0.1.0. The orchestration, the Claude provider (`claude-agent-sdk==0.2.190`), the
+> mock provider and all safety mechanisms are implemented and covered by 209 automated tests
+> (see [Running tests](#running-tests)). See [docs/limitations.md](docs/limitations.md).
 
 ## What it does / does not do
 

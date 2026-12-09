@@ -70,16 +70,15 @@ docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges
    still execute repository code on the host. Use `local_trusted` only for code you trust, and
    Docker for everything else. `AI_TEAM_WORKSPACES_DIR` can keep worktrees outside the state
    directory (defence in depth only).
-7. **Verification runs untrusted code.** Code under test runs in the same process as the test
-   runner and could write a forged JUnit report. The JUnit requirement stops a plain
-   `exit 0`; it does not make verification tamper-proof. Independent tests for runners other
-   than pytest use the exit code unless `independent_test_result_format: junit` is configured.
-8. **The tool guard is fast feedback, not a boundary.** It now denies absolute, `~` and `..`
-   paths and glob patterns, but whether the real CLI could be steered around it has not been
-   tested with live calls.
 5. **Network egress for setup commands** (`setup_network: bridge`) is unrestricted. Use a proxy
    or a custom Docker network if this matters.
 6. **Spending caps are not hard.** `max_budget_usd` is checked by the CLI between turns, so a
    single turn can overshoot. The application reserves the full per-invocation budget against
    `limits.max_total_cost_usd` before every invocation. This bounds total spend at roughly the
    total limit plus one turn's overshoot per concurrent agent.
+7. **Verification runs untrusted code.** Code under test runs in the same process as the test
+   runner and could write a forged JUnit report. The JUnit requirement stops a plain
+   `exit 0`; it does not make verification tamper-proof. Independent tests for runners other
+   than pytest use the exit code unless `independent_test_result_format: junit` is configured.
+8. **The tool guard is fast feedback, not a boundary.** It now denies absolute, `~` and `..`
+   paths and glob patterns, but it has not been adversarially tested against the real CLI.
