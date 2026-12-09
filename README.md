@@ -338,12 +338,6 @@ from `templates/sandbox.Dockerfile`): **209 passed, 1 deselected** in 4m02s. Tha
 test is the opt-in live test (one real Claude call). The independent evaluation's 73
 regression tests also pass against this revision.
 
-First live use: one full run against the demo customer-support repository (a manager-only CSV
-export ticket) reached `ready_for_review` with every required check passing, after one
-correction round and two human-approved test changes. It took 34 agent invocations and cost
-$16.22 as reported by the SDK. It also surfaced several bugs that the deterministic tests
-could not catch; each now has a regression test.
-
 ## Repository layout
 
 ```text
@@ -356,7 +350,7 @@ templates/          annotated config.yaml, sandbox.Dockerfile
 docs/               architecture, implementation plan, configuration, security model, roles,
                     lifecycle, limitations
 examples/           sample ticket, mock script
-tests/              unit/, integration/ (real git, fake gh, real CLI wiring, docker), end_to_end/, live/
+tests/              unit/, integration/ (real git, publication, real CLI wiring, docker), end_to_end/, live/
 ```
 
 ## License
