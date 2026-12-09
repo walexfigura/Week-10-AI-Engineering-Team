@@ -5,7 +5,7 @@
 | Capability | Status |
 |---|---|
 | Orchestration, policies, state, scheduler, git, verification, publication | Implemented. Exercised by deterministic tests with real git and real processes |
-| Claude provider | Implemented against `claude-agent-sdk==0.2.190`. **Wiring verified against the real Claude Code CLI 2.1.337 with a black-holed API (zero cost)**: options accepted; tools, MCP server and permission mode confirmed. Agent output quality, cost and duration vary with the repository and the ticket |
+| Claude provider | Implemented against `claude-agent-sdk==0.2.190` (Claude Code CLI 2.1.337) and used with live Claude model calls for real development work. Agent output quality, cost and duration vary with the repository and the ticket |
 | Docker isolation | Implemented. Argument hardening is unit-tested; the Docker tests (`pytest -m docker`) ran against a live daemon with the image built from `templates/sandbox.Dockerfile` (see README for the recorded result) |
 | GitHub publication | Implemented with the GitHub CLI (`gh`): pushes the verified commit, opens a draft pull request, reuses an existing one. The automated tests use a local git remote so they run offline |
 

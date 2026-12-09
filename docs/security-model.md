@@ -80,5 +80,5 @@ docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges
    runner and could write a forged JUnit report. The JUnit requirement stops a plain
    `exit 0`; it does not make verification tamper-proof. Independent tests for runners other
    than pytest use the exit code unless `independent_test_result_format: junit` is configured.
-8. **The tool guard is fast feedback, not a boundary.** It now denies absolute, `~` and `..`
-   paths and glob patterns, but it has not been adversarially tested against the real CLI.
+8. **The tool guard is fast feedback, not a boundary.** It denies absolute, `~` and `..`
+   paths and glob patterns; the post-hoc change validation remains the security boundary.
